@@ -1,0 +1,453 @@
+// Crawlboard front end. All text from the server is inserted with textContent (never innerHTML).
+const $ = (s, r = document) => r.querySelector(s);
+const h = (tag, attrs = {}, ...kids) => {
+  const e = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs || {})) {
+    if (k === "class") e.className = v;
+    else if (k.startsWith("on")) e.addEventListener(k.slice(2), v);
+    else if (v !== false && v != null) e.setAttribute(k, v === true ? "" : v);
+  }
+  for (const kid of kids.flat()) if (kid != null && kid !== false) e.append(kid.nodeType ? kid : document.createTextNode(String(kid)));
+  return e;
+};
+const api = async (path, opts) => {
+  const res = await fetch(path, opts && opts.body ? { ...opts, headers: { "content-type": "application/json" }, body: JSON.stringify(opts.body) } : opts);
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.error || "Request failed");
+  return data;
+};
+const TABS = [["today", "Today"], ["jobs", "Jobs"], ["add", "Add a job"], ["companies", "Companies"], ["profile", "Profile"], ["friends", "Friends"], ["settings", "Settings"], ["log", "Log"]];
+let lastAddMsg = [];
+let tab = "today", status = null, timer = null;
+
+const STAGES = [
+  ["scan", "Search", "Reads company job boards and job APIs"],
+  ["import", "Import", "Keeps only your titles and places, removes duplicates"],
+  ["validate", "Validate", "Real? Under 30 days? Still open?"],
+  ["checks", "Safety checks", "Ghost jobs, scams, visa sponsorship"],
+  ["prescore", "Quick score", "Title, location, employer, salary"],
+  ["ai", "AI match", "Reads the best 100 against your CV"],
+  ["done", "Ready", "Shortlist is waiting"],
+];
+
+function stageStates(run) {
+  const cur = STAGES.findIndex((s) => s[0] === run.stage);
+  return STAGES.map((_, i) => {
+    if (run.running) return i < cur ? "done" : i === cur ? "active" : "idle";
+    return run.finishedAt ? "done" : "idle";
+  });
+}
+
+function flowCard(st) {
+  const run = st.run, s = stageStates(run), shortlisted = st.counts.shortlisted || 0, due = st.reminders.length;
+  const setupNeeded = !st.hasKey || !st.hasProfile;
+  const idle = !run.running;
+  const you = [
+    [setupNeeded ? "needed" : "done", "Set up", setupNeeded ? "Add your CV and Gemini key" : "CV and key are set"],
+    null, null,
+    [idle && (st.counts.new || 0) > 0 ? "needed" : "idle", "Check amber jobs", "Unverified: open the company page yourself"],
+    null,
+    [idle && shortlisted > 0 ? "needed" : "idle", "Review shortlist", "Open each job, read the score breakdown"],
+    [idle && shortlisted > 0 ? "needed" : "idle", "Apply on company site", "Use the Copy panel, then press Submit yourself"],
+    [due > 0 ? "needed" : "idle", "Follow-up drafts", due > 0 ? `${due} due: open the Gmail draft and send it yourself` : "Max 2, one per week"],
+  ];
+  const agentRows = [...STAGES.map((x, i) => [s[i], x[1], x[2]]), null];
+  const grid = h("div", { class: "flow" }, h("h4", {}, "Crawlboard does (automatic)"), h("span"), h("h4", { class: "you" }, "You do (manual)"));
+  agentRows.forEach((a, i) => {
+    const y = you[i];
+    const prevActive = i > 0 && s[i - 1] === "done" && s[i] === "active";
+    grid.append(
+      a ? h("div", { class: `node ${a[0]}` }, h("b", {}, a[1]), h("span", {}, a[0] === "active" ? run.message : a[2])) : h("div"),
+      y ? h("div", { class: `hline ${y[0] === "needed" ? "flow-on" : ""}` }) : h("span"),
+      y ? h("div", { class: `node ${y[0]}` }, h("b", {}, y[1], y[0] === "needed" ? h("em", { class: "tag" }, "Your turn") : null), h("span", {}, y[2])) : h("div"),
+    );
+    if (i < agentRows.length - 1) grid.append(h("div", { class: `vline ${prevActive || (run.running && s[i] === "active") ? "flow-on" : ""}` }), h("span"), h("div", { class: "vline" }));
+  });
+  return h("div", { class: "card" }, h("h2", {}, "How it flows"), grid);
+}
+
+const STEP_OF = { scan: 0, import: 1, validate: 2, checks: 2, prescore: 3, ai: 3, done: 4 };
+const PCT = { scan: 8, import: 25, validate: 40, checks: 55, prescore: 70, ai: 85, done: 100 };
+const STEP_NAMES = ["Read company pages", "Keep your regions", "Safety checks", "Score your fit", "Shortlist ready"];
+let progressEl = null;
+
+// The progress card is built once and then updated in place, so the page no longer flickers while a search runs.
+function progressCard() {
+  const el = h("div", { class: "card prog" });
+  const title = h("h2", { class: "grow", style: "margin:0" }), pill = h("span"), msg = h("div", { class: "small mute" });
+  const fill = h("div", { class: "fill" }), track = h("div", { class: "track" }, fill);
+  const stepEls = STEP_NAMES.map((n) => { const d = h("span", { class: "dotm" }), sub = h("span"); const e = h("div", { class: "step todo" }, d, h("div", {}, h("b", {}, n), sub)); e._d = d; e._s = sub; return e; });
+  el.append(h("div", { class: "row" }, title, pill), h("div", { class: "steps" }, stepEls), track, msg);
+  el.update = (run) => {
+    const cur = run.running ? (STEP_OF[run.stage] ?? 0) : run.finishedAt ? 5 : -1, c = run.counts || {};
+    const subs = ["Done", `${c.new_jobs ?? 0} kept`, `${c.scam_flagged ?? 0} scam flags`, `${c.ai_scored ?? 0} scored`, "Waiting for you"];
+    stepEls.forEach((e, i) => {
+      const st = i < cur ? "done" : i === cur ? "active" : "todo";
+      e.className = `step ${st}`; e._d.textContent = st === "done" ? "✓" : String(i + 1);
+      e._s.textContent = st === "active" ? run.message : st === "done" ? subs[i] : "Waiting";
+    });
+    title.textContent = run.running ? "Looking for jobs…" : run.finishedAt ? "Last search finished" : "No search yet";
+    const secs = run.startedAt ? Math.max(0, Math.round((Date.now() - new Date(run.startedAt).getTime()) / 1000)) : 0;
+    pill.className = `pill ${run.running ? "live" : ""}`; pill.replaceChildren(...[run.running ? h("i") : null, run.running ? `Live · ${Math.floor(secs / 60)} min ${secs % 60} s` : run.finishedAt ? `Finished ${new Date(run.finishedAt).toLocaleString()}` : "Ready"].filter(Boolean));
+    fill.style.width = `${run.running ? (PCT[run.stage] ?? 5) : run.finishedAt ? 100 : 0}%`;
+    track.className = `track ${run.running ? "live" : ""}`;
+    msg.textContent = run.error ? `The run stopped: ${run.error}` : run.running ? "You can leave this page. The search keeps going." : run.finishedAt ? "" : "Add your CV in Profile, then press Find jobs now.";
+  };
+  el.update(status.run);
+  return el;
+}
+
+async function testGemini(btn) {
+  btn.disabled = true; const old = btn.textContent; btn.textContent = "Testing (up to 2 minutes)…";
+  try { const r = await api("/api/gemini/test", { method: "POST", body: {} }); alert(r.message); } catch (er) { alert(`The test could not finish: ${er.message}`); }
+  btn.disabled = false; btn.textContent = old;
+}
+
+async function renderToday() {
+  const st = status, run = st.run, view = $("#view");
+  view.replaceChildren();
+  const [reg, cfg, sch0] = await Promise.all([api("/api/regions"), api("/api/settings"), api("/api/schedule")]); void sch0;
+  const sel = [...reg.selected];
+  const regMsg = h("div", { class: "small mute", style: "margin-top:6px" }, sel.length ? "Only these regions are searched and scored. Other regions are still saved (Jobs > Other regions)." : "No region picked yet: only your own places from Profile are searched.");
+  const today = new Date().toLocaleDateString(undefined, { weekday: "long", day: "numeric", month: "long" });
+  view.append(h("div", { class: "head" },
+    h("div", { class: "grow" }, h("h1", {}, "Today"), h("div", { class: "mute" }, run.running ? `${today} · searching now` : today)),
+    h("button", { class: "btn", disabled: run.running, onclick: async () => { try { await api("/api/run", { method: "POST", body: {} }); status = await api("/api/status"); await renderToday(); poll(); } catch (e) { alert(e.message); } } }, run.running ? "Searching…" : "Find jobs now")));
+  view.append(h("div", { style: "margin-bottom:20px" }, h("div", { class: "small mute", style: "margin-bottom:6px;font-weight:600" }, "Search regions · pick up to 2"),
+    regionButtons(reg.regions, sel, 2, async (chosen) => { const r = await api("/api/regions", { method: "PUT", body: { selected: chosen } }); regMsg.textContent = r.promoted ? `Saved. ${r.promoted} saved jobs from these regions will be checked on the next run.` : "Saved. Press Find jobs now to use it."; }), regMsg));
+  if (run.needsYou) view.append(h("div", { class: "notice" }, run.needsYou));
+  progressEl = progressCard(); view.append(progressEl);
+  const vc = st.verdicts || {}, cn = st.counts || {};
+  const tile = (lab, num, sub, dot) => h("div", { class: "tile" }, h("div", { class: "lab" }, h("i", { style: `background:${dot}` }), lab), run.running && lab !== "New" ? h("span", { class: `skel live`, style: "width:64px;height:38px;margin-top:6px" }) : h("div", { class: "num" }, String(num ?? 0)), h("div", { class: "sub" }, sub));
+  view.append(h("div", { class: "tiles" }, tile("New", cn.new, "waiting for your look", "var(--accent-deep)"), tile("Can apply", vc.green, "no deal-breakers", "var(--ok-dot)"), tile("Check first", vc.amber, "one thing to verify", "var(--warn-dot)"), tile("Not for you", vc.red, "deal-breaker found", "var(--bad-dot)")));
+  const jobs = (await api("/api/jobs?status=shortlisted")).slice(0, 8);
+  const best = h("div", { class: "card" }, h("div", { class: "row", style: "margin-bottom:6px" }, h("h2", { class: "grow", style: "margin:0" }, "Best matches"), h("button", { class: "btn ghost sm", onclick: () => { tab = "jobs"; refresh(); } }, "Open all jobs")));
+  if (jobs.length) best.append(jobsTable(jobs));
+  else if (run.running) for (let i = 0; i < 3; i++) best.append(h("div", { class: "row", style: "padding:12px 0" }, h("span", { class: "skel live", style: "width:42px;height:42px" }), h("span", { class: "skel live", style: "width:300px;height:14px" })));
+  else best.append(h("div", { class: "mute" }, "Nothing shortlisted yet. Press Find jobs now."));
+  const next = h("div", { class: "card" }, h("h2", {}, "Your next steps"));
+  const todo = (text, on) => next.append(h("div", { class: "todo" }, h("i"), on ? h("a", { href: "#", onclick: (e) => { e.preventDefault(); on(); } }, text) : h("span", {}, text)));
+  if (!st.hasProfile) todo("Add your CV in Profile", () => { tab = "profile"; refresh(); });
+  if (!st.hasKey) todo("Add your Gemini key in Settings", () => { tab = "settings"; refresh(); });
+  for (const r of st.reminders) todo(`Send follow-up ${r.n} of 2 to ${r.employer} (you press Send)`, () => openJob(r.job_id));
+  if (jobs.length) todo(`Review ${jobs.length} shortlisted job${jobs.length > 1 ? "s" : ""} and apply yourself`, () => openJob(jobs[0].id));
+  if (vc.amber) todo(`Check ${vc.amber} “Check first” job${vc.amber > 1 ? "s" : ""}`, () => { tab = "jobs"; refresh(); });
+  if (!next.querySelector(".todo")) next.append(h("div", { class: "mute small" }, "Nothing waiting for you."));
+  const ai = h("div", { class: "card" }, h("h2", {}, "AI helper"), h("div", { style: "margin-bottom:8px" }, st.hasKey ? h("span", { class: "badge b-ok" }, `Key saved · ${cfg.model}`) : h("span", { class: "badge b-warn" }, "No key yet")),
+    h("div", { class: "small mute" }, `Only the best ${cfg.aiTopN} jobs per search are sent to the AI. Your key stays on this PC.`),
+    h("div", { class: "row", style: "margin-top:10px" }, h("button", { class: "btn ghost sm", onclick: (e) => testGemini(e.target) }, "Test Gemini"), h("button", { class: "btn ghost sm", onclick: () => { tab = "settings"; refresh(); } }, "Settings")));
+  view.append(h("div", { class: "two" }, best, h("div", {}, next, ai)));
+  view.append(flowCard(st));
+  const sch = await api("/api/schedule");
+  const en = h("input", { type: "checkbox", style: "width:auto" }); en.checked = sch.enabled;
+  const tm = h("input", { type: "time", value: sch.time, style: "width:auto" });
+  view.append(h("div", { class: "card" }, h("h2", {}, "Daily automatic search"),
+    h("div", { class: "row" }, h("label", { style: "margin:0" }, en, " Run every day at "), tm,
+      h("button", { class: "btn sm", onclick: async () => { await api("/api/schedule", { method: "PUT", body: { enabled: en.checked, time: tm.value } }); alert("Saved. Works while your PC and Docker are on."); } }, "Save")),
+    h("div", { class: "small mute" }, "The search runs by itself, then your shortlist and follow-ups are waiting here. Crawlboard never sends anything.")));
+  const mx = h("div", { class: "card" }, h("h2", {}, "Housekeeping"), h("div", { class: "row" },
+    h("button", { class: "btn ghost sm", onclick: async () => { const p = await api("/api/cleanup/preview"); if (confirm(`Clean up: ${p.toExpire} jobs older than 30 days will be marked expired and ${p.toDelete} old expired/skipped jobs deleted. Jobs you applied to are kept. Continue?`)) { const r = await api("/api/cleanup", { method: "POST", body: {} }); alert(`Done: ${r.expired} expired, ${r.deleted} deleted.`); refresh(); } } }, "Clean up old jobs"),
+    h("a", { class: "btn ghost sm", href: "/api/export/jobs.csv" }, "Download jobs (CSV)"), h("a", { class: "btn ghost sm", href: "/api/export/events.csv" }, "Download event log (CSV)")));
+  view.append(mx);
+}
+
+function badge(text, cls) { return h("span", { class: `badge ${cls}` }, text); }
+function badgesFor(j) {
+  const out = [];
+  if (j.validation_status === "verified") out.push(badge("Verified", "b-ok")); else if (j.validation_status === "unverified") out.push(badge("Unverified", "b-warn")); else if (j.validation_status === "failed") out.push(badge("Failed check", "b-bad"));
+  if (j.shared_by) out.push(badge(`Shared by ${j.shared_by}`, "b-info"));
+  if (j.scam_flag) out.push(badge("Scam warning", "b-bad"));
+  if (j.ghost_risk === "high") out.push(badge("Ghost risk: high", "b-bad")); else if (j.ghost_risk === "medium") out.push(badge("Ghost risk: medium", "b-warn"));
+  if (j.target_list) out.push(badge("Designated employer", "b-info"));
+  try { const sp = JSON.parse(j.sponsorship || "null"); if (sp?.signal === "offered") out.push(badge("Sponsorship signals", "b-ok")); else if (sp?.signal === "not_offered") out.push(badge("No sponsorship", "b-bad")); } catch {}
+  return out;
+}
+const VERDICT = { green: ["Can apply", "b-ok"], amber: ["Check first", "b-warn"], red: ["Not worth it", "b-bad"] };
+function verdictBadge(v) { return v && VERDICT[v] ? h("span", { class: `badge ${VERDICT[v][1]}` }, VERDICT[v][0]) : h("span", { class: "small mute" }, "-"); }
+function jobsTable(jobs) {
+  const t = h("table", {}, h("thead", {}, h("tr", {}, ["Score", "Job", "Where", "Can I apply?", "Checks", "Status"].map((x) => h("th", {}, x)))));
+  const b = h("tbody");
+  for (const j of jobs) {
+    b.append(h("tr", { class: "job", onclick: () => openJob(j.id) },
+      h("td", {}, h("span", { class: "score" }, j.final_score ?? "-")),
+      h("td", {}, h("b", {}, j.title), h("div", { class: "mute small" }, j.employer)),
+      h("td", { class: "small" }, j.location || j.country),
+      h("td", {}, verdictBadge(j.verdict)),
+      h("td", {}, badgesFor(j)),
+      h("td", { class: "small" }, j.status)));
+  }
+  t.append(b); return t;
+}
+
+async function renderJobs() {
+  const view = $("#view"); view.replaceChildren();
+  const reg = await api("/api/regions");
+  const sel = h("select", { style: "width:auto" }, [["", "Active (not expired/skipped)"], ["shortlisted", "Shortlisted"], ["new", "New"], ["applied", "Applied"], ["interview", "Interview"], ["offer", "Offer"], ["rejected", "Rejected"], ["no_response", "No response"], ["other_region", "Other regions (hidden)"], ["close_match", "Close matches (hidden)"], ["skipped", "Skipped"], ["expired", "Expired"], ["all", "Everything"]].map(([v, l]) => h("option", { value: v }, l)));
+  const ver = h("select", { style: "width:auto" }, [["", "Any verdict"], ["green", "Can apply"], ["amber", "Check first"], ["red", "Not worth it"]].map(([v, l]) => h("option", { value: v }, l)));
+  const rg = h("select", { style: "width:auto" }, [h("option", { value: "" }, "Any region"), ...reg.regions.map((r) => h("option", { value: r.id }, r.label))]);
+  const q = h("input", { placeholder: "Search title, company, place", style: "max-width:260px" });
+  const holder = h("div");
+  const load = async () => {
+    const qs = new URLSearchParams({ status: sel.value, verdict: ver.value, region: rg.value, q: q.value });
+    const rows = await api(`/api/jobs?${qs}`);
+    holder.replaceChildren(h("div", { class: "small mute", style: "margin-bottom:6px" }, `${rows.length} jobs${rows.length === 500 ? " (showing the first 500)" : ""}`), jobsTable(rows));
+  };
+  let t; q.addEventListener("input", () => { clearTimeout(t); t = setTimeout(load, 300); });
+  for (const el of [sel, ver, rg]) el.addEventListener("change", load);
+  view.append(h("div", { class: "card" }, h("div", { class: "row" }, h("h2", { class: "grow" }, "Jobs"), q, sel, ver, rg), holder));
+  await load();
+}
+
+async function copyText(text, btn) { try { await navigator.clipboard.writeText(text); const o = btn.textContent; btn.textContent = "Copied"; setTimeout(() => (btn.textContent = o), 1200); } catch { prompt("Copy this:", text); } }
+
+async function openJob(id) {
+  const d = await api(`/api/jobs/${encodeURIComponent(id)}`), j = d.job, docs = d.docs;
+  const dr = $("#drawer"); dr.hidden = false; dr.replaceChildren();
+  const bd = (() => { try { return JSON.parse(j.breakdown || "null"); } catch { return null; } })();
+  const reasons = (v) => { try { return JSON.parse(v || "[]"); } catch { return []; } };
+  const sp = (() => { try { return JSON.parse(j.sponsorship || "null"); } catch { return null; } })();
+  dr.append(h("div", { class: "row" }, h("h2", { class: "grow" }, j.title), h("button", { class: "btn ghost sm", onclick: () => (dr.hidden = true) }, "Close")),
+    h("div", { class: "mute" }, `${j.employer} | ${j.location || j.country} | ${j.status}`),
+    h("div", { class: "row", style: "margin:8px 0" }, badgesFor(j)),
+    h("div", { class: "row" }, j.url ? h("a", { class: "btn sm", href: j.url, target: "_blank", rel: "noopener noreferrer" }, "Open the job posting") : null,
+      h("button", { class: "btn ghost sm", onclick: () => openShare(j) }, "Share with a friend"),
+      ...[["shortlisted", "Shortlist"], ["skipped", "Skip"], ["applied", "I applied"], ["interview", "Interview"], ["offer", "Offer"], ["rejected", "Rejected"]].map(([s, l]) => h("button", { class: "btn ghost sm", onclick: async () => { await api(`/api/jobs/${encodeURIComponent(id)}/status`, { method: "POST", body: { status: s } }); openJob(id); refresh(); } }, l))));
+  const vd = (() => { try { return JSON.parse(j.verdict_reasons || "null"); } catch { return null; } })();
+  if (j.verdict && vd) {
+    const col = { green: "good", amber: "", red: "bad" }[j.verdict];
+    dr.append(h("div", { class: `notice ${col}`, style: "margin:10px 0" }, h("b", {}, `Can I apply? ${vd.headline}`),
+      h("ul", { class: "small", style: "margin:6px 0 0" }, vd.reasons.map((r) => h("li", {}, `${{ red: "Red", amber: "Amber", green: "Green" }[r.level]}: ${r.text}`)))));
+  }
+  if (j.shared_by) dr.append(h("div", { class: "notice", style: "margin:10px 0" }, h("b", {}, `Shared by ${j.shared_by}`), j.shared_note ? h("div", { class: "small" }, j.shared_note) : null, h("div", { class: "small mute" }, "Treat shared jobs like any other: check the posting yourself.")));
+  if (bd) {
+    dr.append(h("h3", {}, `Score ${j.final_score ?? "-"} (why)`));
+    const rows = [["Skills fit (AI)", bd.skills, 45], ["Title / seniority", bd.title, 20], ["Location", bd.location, 15], ["Employer", bd.employer, 10], ["Salary", bd.salary, 10]];
+    for (const [l, v, w] of rows) dr.append(h("div", { class: "row small", style: "gap:8px" }, h("div", { style: "width:130px" }, `${l} (${w}%)`), h("div", { class: "grow bar" }, h("i", { style: `width:${v ?? 0}%` })), h("div", { style: "width:46px;text-align:right" }, v === null ? "n/a" : v)));
+    if (bd.skills === null) dr.append(h("div", { class: "small mute" }, "Not AI-scored yet: this is the quick-check score only."));
+    if (j.ai_reason) dr.append(h("div", { class: "small", style: "margin-top:6px" }, j.ai_reason));
+  }
+  const sec = (title, items) => items.length ? [h("h3", {}, title), h("ul", { class: "small" }, items.map((x) => h("li", {}, x)))] : [];
+  dr.append(...sec("Validation", reasons(j.validation_reasons)), ...sec("Ghost / scam", reasons(j.ghost_reasons)), ...sec("Visa sponsorship", sp?.evidence ?? []));
+
+  dr.append(h("div", { class: "card", style: "margin-top:10px" }, h("h3", { style: "margin-top:0" }, "How to apply (you do this part)"),
+    h("ol", { class: "small" }, h("li", {}, "Below, press Cover letter and Copy panel (Tailored CV if you want one)."), h("li", {}, "Press the orange button to open the company's own application page."), h("li", {}, "Copy each answer from the Copy panel into the form, paste the cover letter, upload your CV."), h("li", {}, "Press Submit yourself on the company site, then come back and press I applied. The follow-up reminders start from that moment.")),
+    (j.apply_url || j.url) ? h("a", { class: "btn", href: j.apply_url || j.url, target: "_blank", rel: "noopener noreferrer" }, "Open the application page") : null));
+  const em = encodeURIComponent(j.employer);
+  dr.append(h("div", { class: "small", style: "margin:8px 0" }, h("b", {}, "Check the employer (opens in a new tab): "),
+    ...[["LinkedIn", `https://www.linkedin.com/search/results/companies/?keywords=${em}`], ["Glassdoor", `https://www.glassdoor.com/Search/results.htm?keyword=${em}`], ["Recent news", `https://www.google.com/search?q=${em}+layoffs+OR+news&tbm=nws`]].map(([l, u]) => h("a", { class: "btn ghost sm", style: "margin-right:6px", href: u, target: "_blank", rel: "noopener noreferrer" }, l))));
+  dr.append(h("h3", {}, "Application kit"));
+  const kitBtn = (kind, label) => h("button", { class: "btn ghost sm", onclick: async (e) => { e.target.disabled = true; e.target.textContent = "Working…"; try { await api(`/api/jobs/${encodeURIComponent(id)}/kit/${kind}`, { method: "POST", body: {} }); openJob(id); } catch (er) { alert(er.message); e.target.disabled = false; e.target.textContent = label; } } }, docs[kind] ? `Redo: ${label}` : label);
+  dr.append(h("div", { class: "row" }, kitBtn("cover_letter", "Cover letter"), kitBtn("tailored_cv", "Tailored CV"), kitBtn("interview_prep", "Interview prep"), kitBtn("contacts", "Find contacts"), kitBtn("answers", "Copy panel")));
+  if (docs.cover_letter) dr.append(h("h3", {}, "Cover letter"), h("pre", { class: "doc" }, docs.cover_letter), h("button", { class: "btn ghost sm", onclick: (e) => copyText(docs.cover_letter, e.target) }, "Copy"));
+  if (docs.tailored_cv) dr.append(h("h3", {}, "Tailored CV"), h("a", { class: "btn sm", href: `/print/cv/${encodeURIComponent(id)}`, target: "_blank", rel: "noopener" }, "Open printable CV (Print > Save as PDF)"));
+  if (docs.interview_prep) dr.append(h("h3", {}, "Interview preparation"), h("pre", { class: "doc" }, docs.interview_prep));
+  if (docs.contacts) { dr.append(h("h3", {}, "Contact finder (you open the links; nothing is sent)")); for (const c of JSON.parse(docs.contacts)) dr.append(h("div", { class: "card", style: "padding:10px" }, h("b", {}, c.label), h("div", { class: "small" }, c.note), h("div", { class: "row", style: "margin-top:6px" }, h("a", { class: "btn sm", href: c.searchUrl, target: "_blank", rel: "noopener noreferrer" }, "Search on LinkedIn"), c.note ? h("button", { class: "btn ghost sm", onclick: (e) => copyText(c.note, e.target) }, "Copy note") : null))); }
+  if (docs.answers) { dr.append(h("h3", {}, "Copy panel: paste into the application form")); for (const f of JSON.parse(docs.answers)) dr.append(h("div", { class: "row", style: "margin-bottom:6px" }, h("div", { class: "grow" }, h("div", { class: "small mute" }, f.label), h("div", { class: "small" }, f.value.length > 160 ? `${f.value.slice(0, 160)}…` : f.value)), h("button", { class: "btn ghost sm", onclick: (e) => copyText(f.value, e.target) }, "Copy"))); dr.append(h("div", { class: "small mute" }, "Crawlboard never submits anything. You press Submit yourself.")); }
+
+  if (j.status === "applied" || j.status === "no_response") {
+    dr.append(h("h3", {}, "Follow-ups (max 2, a week apart)"));
+    for (const n of [1, 2]) {
+      const rem = d.reminders.find((r) => r.n === n);
+      dr.append(h("div", { class: "row", style: "margin-bottom:6px" }, h("div", { class: "grow small" }, `Follow-up ${n}: due ${rem ? new Date(rem.due).toLocaleDateString() : "-"}${rem?.done ? " (done)" : ""}`),
+        h("button", { class: "btn ghost sm", onclick: async (e) => { try { const to = prompt("Recruiter email (optional, leave blank to type it in Gmail):", "") ?? ""; e.target.disabled = true; const r = await api(`/api/jobs/${encodeURIComponent(id)}/followup/${n}`, { method: "POST", body: { to } }); window.open(r.gmailUrl, "_blank", "noopener"); alert(`${r.note}\n\nSubject: ${r.subject}`); } catch (er) { alert(er.message); } e.target.disabled = false; } }, "Open Gmail draft"),
+        h("button", { class: "btn ghost sm", onclick: async () => { await api(`/api/jobs/${encodeURIComponent(id)}/reminder/${n}/done`, { method: "POST", body: {} }); openJob(id); refresh(); } }, "I sent it")));
+    }
+  }
+}
+
+function field(label, input) { return h("div", {}, h("label", {}, label), input); }
+const LANGS = ["French", "German", "Arabic", "Spanish", "Dutch", "Italian", "Portuguese", "Mandarin", "Hindi", "Japanese", "Russian", "Polish"];
+function regionButtons(all, selected, max, onChange) {
+  const row = h("div", { class: "row", style: "gap:6px" });
+  const draw = () => row.replaceChildren(...all.map((r) => h("button", { class: `chip ${selected.includes(r.id) ? "on" : ""}`, type: "button", onclick: () => {
+    if (selected.includes(r.id)) selected.splice(selected.indexOf(r.id), 1);
+    else { if (max && selected.length >= max) { alert(`You can pick up to ${max} regions at once. Click a selected one to unselect it first.`); return; } selected.push(r.id); }
+    draw(); onChange(selected);
+  } }, r.label)));
+  draw(); return row;
+}
+
+async function renderProfile() {
+  const p = await api("/api/profile"), reg = await api("/api/regions"), view = $("#view"); view.replaceChildren();
+  const rules = p.rules || {}; delete p.locations;
+  const f = {}; const mk = (k, ph = "") => (f[k] = h("input", { value: p[k] ?? "", placeholder: ph }));
+  const ta = (k, rows = 4) => { f[k] = h("textarea", { rows }); f[k].value = Array.isArray(p[k]) ? p[k].join("\n") : p[k] ?? ""; return f[k]; };
+  f.remoteOk = h("input", { type: "checkbox", style: "width:auto" }); f.remoteOk.checked = p.remoteOk;
+  const langBoxes = LANGS.map((l) => { const cb = h("input", { type: "checkbox", style: "width:auto" }); cb.checked = (rules.languages || []).includes(l.toLowerCase()); cb.dataset.lang = l.toLowerCase(); return h("label", { style: "margin:0 12px 0 0" }, cb, " " + l); });
+  const office = h("select", { style: "width:auto" }, [["any", "Any (remote, hybrid or on-site)"], ["hybrid", "Remote or hybrid up to N days in the office"], ["remote", "Remote only"]].map(([v, l]) => h("option", { value: v }, l))); office.value = rules.office || "any";
+  const days = h("input", { type: "number", min: 0, max: 5, value: rules.maxOfficeDays ?? 3, style: "width:70px" });
+  const needs = h("input", { type: "checkbox", style: "width:auto" }); needs.checked = rules.needsSponsorship !== false;
+  const clr = h("input", { type: "checkbox", style: "width:auto" }); clr.checked = rules.skipClearance !== false;
+  const rtw = [...(rules.rightToWorkIn || [])];
+  const save = async () => {
+    const body = {}; for (const [k, el] of Object.entries(f)) body[k] = el.type === "checkbox" ? el.checked : el.value;
+    body.rules = { languages: [...document.querySelectorAll("[data-lang]")].filter((c) => c.checked).map((c) => c.dataset.lang), office: office.value, maxOfficeDays: Number(days.value), needsSponsorship: needs.checked, rightToWorkIn: rtw, skipClearance: clr.checked };
+    const r = await api("/api/profile", { method: "PUT", body }); alert(`Saved. ${r.rechecked} jobs were re-checked against your deal-breakers.`); refresh();
+  };
+  view.append(h("div", { class: "card" }, h("h2", {}, "Your profile"),
+    h("div", { class: "grid2" }, field("Full name", mk("name")), field("Email", mk("email")), field("Phone", mk("phone")), field("LinkedIn link", mk("linkedin")), field("City / current location", mk("city")), field("Notice period", mk("noticePeriod", "e.g. 1 month")), field("Expected salary", mk("expectedSalary")), field("Work authorization / visa status", mk("workAuthorization")), field("Languages", mk("languages")), field("Minimum yearly salary (number, optional)", mk("minSalary"))),
+    field("Paste your full CV text here (used by the AI, never shared except with Google Gemini when you press a button or run a search)", ta("cvText", 14)),
+    h("div", { class: "grid2" }, field("Job titles you want (one per line)", ta("targetTitles", 6)), field("Titles to exclude (one per line)", ta("excludeTitles", 6))),
+    h("div", { id: "places" }),
+    h("label", {}, f.remoteOk, " Remote roles are fine"),
+    h("div", { class: "row", style: "margin-top:12px" }, h("button", { class: "btn", onclick: save }, "Save profile"))));
+  view.append(h("div", { class: "card" }, h("h2", {}, "Deal-breakers: the \"Can I apply?\" check"),
+    h("div", { class: "small mute" }, "Every job gets a Green, Amber or Red verdict from these rules. Red jobs are not sent to the AI and are never shortlisted automatically. They stay visible so you can overrule."),
+    h("h3", {}, "Work permit"),
+    h("label", {}, needs, " I need the employer to sponsor my work permit"),
+    h("div", { class: "small mute" }, "I already have the right to work in these regions (sponsorship is not checked there):"),
+    regionButtons(reg.regions, rtw, 0, () => {}),
+    h("label", { style: "margin-top:8px" }, clr, " Skip jobs that need a security clearance"),
+    h("h3", {}, "Languages I do NOT speak (jobs that require them become Red)"),
+    h("div", { class: "row" }, langBoxes),
+    h("h3", {}, "Office days"), h("div", { class: "row" }, office, h("span", { class: "small" }, "max office days a week:"), days),
+    h("div", { class: "small mute", style: "margin-top:6px" }, "Minimum salary is set in your profile above. Pay is compared as written, without currency conversion."),
+    h("div", { class: "row", style: "margin-top:12px" }, h("button", { class: "btn", onclick: save }, "Save deal-breakers"))));
+}
+
+async function drawPlaces() {
+  const box = $("#places"); if (!box) return;
+  const d = await api("/api/places"); let places = d.places;
+  const save = async () => { await api("/api/places", { method: "PUT", body: { places } }); drawPlaces(); };
+  const sel = h("select", { style: "width:auto" }, d.countries.map((c) => h("option", { value: c }, c)));
+  const city = h("input", { placeholder: "City (optional), e.g. Toronto", style: "max-width:260px" });
+  box.replaceChildren(h("label", {}, "Where should Crawlboard search? Pick a country, optionally a city, then press Add place."),
+    h("div", { class: "row" }, sel, city, h("button", { class: "btn sm", onclick: async () => { places = [...places, { country: sel.value.toLowerCase(), city: city.value.trim() }]; await save(); } }, "Add place")),
+    h("div", { class: "row", style: "margin:6px 0" }, places.length ? places.map((p, i) => h("span", { class: "badge b-info" }, `${p.city ? p.city + ", " : ""}${p.country} `, h("a", { href: "#", style: "margin-left:6px", onclick: async (e) => { e.preventDefault(); places = places.filter((_, k) => k !== i); await save(); } }, "x"))) : h("span", { class: "small mute" }, "No place chosen yet: Canada and Australia are searched by default.")),
+    h("div", { class: "small mute" }, "Places are saved when you press Add or x. City search works through Adzuna (needs free keys in Settings) and the location on company boards. UAE has no free job API, so UAE jobs come from company career pages only."));
+}
+
+async function renderSettings() {
+  const s = await api("/api/settings"), view = $("#view"); view.replaceChildren();
+  const g = h("input", { type: "password", placeholder: s.geminiKeySet ? "A key is saved. Paste a new one to replace it." : "Paste your Gemini key here", autocomplete: "off" });
+  const feeds = h("input", { type: "checkbox", style: "width:auto" }); feeds.checked = s.feedsEnabled !== false;
+  const mdl = h("input", { placeholder: "e.g. gemini-3.8-flash (optional)", value: s.savedModel || "" });
+  const a1 = h("input", { placeholder: "Adzuna app id (optional)" }), a2 = h("input", { type: "password", placeholder: "Adzuna app key (optional)" });
+  const save = async (extra) => { await api("/api/settings", { method: "PUT", body: { geminiKey: g.value, feedsEnabled: feeds.checked, model: mdl.value, adzunaAppId: a1.value, adzunaAppKey: a2.value, ...extra } }); alert("Saved."); refresh(); };
+  // What Google says this key can use: filled in after the page appears
+  const detected = h("div", { class: "detected" }, s.geminiKeySet ? h("span", { class: "pill live" }, h("i"), "Checking your key with Google…") : h("div", { class: "small mute" }, "Save your key and Crawlboard will check it and show the models it can use."));
+  if (s.geminiKeySet) api("/api/gemini/models").then((r) => {
+    if (!detected.isConnected) return;
+    if (!r.ok) { detected.replaceChildren(h("div", { class: "notice bad", style: "margin:0" }, h("b", {}, "This key is not working. "), r.message)); return; }
+    detected.replaceChildren(h("div", { class: "row", style: "margin-bottom:8px" }, h("span", { class: "badge b-ok" }, "Key accepted by Google"), h("span", { class: "small mute" }, `Now using ${r.inUse}`)),
+      h("div", { class: "small mute", style: "margin-bottom:6px" }, "Models this key can use (click one to use it):"),
+      h("div", { class: "row", style: "gap:6px" }, r.models.slice(0, 8).map((m, i) => h("button", { class: `chip ${m === r.inUse ? "on" : ""}`, type: "button", title: i === 0 ? "Newest stable model" : "", onclick: () => save({ model: m, geminiKey: "" }) }, m + (i === 0 ? " · newest" : "")))));
+  }).catch((e) => detected.replaceChildren(h("div", { class: "small mute" }, `Could not check the key: ${e.message}`)));
+  view.append(h("div", { class: "head" }, h("div", { class: "grow" }, h("h1", {}, "Settings"), h("div", { class: "mute" }, `Crawlboard v${status.version || ""} · keys are stored only on this PC`)),
+    h("button", { class: "btn", onclick: () => save() }, "Save settings")));
+  const ai = h("div", { class: "card" }, h("h2", {}, "AI helper (Google Gemini)"), h("div", { class: "small mute" }, "Free key from Google AI Studio. It reads the best jobs against your CV and writes cover letters."),
+    field("Gemini API key", g), h("div", { style: "margin-top:12px" }, detected),
+    field("Model (leave empty to use the built-in default)", mdl),
+    h("div", { class: "row", style: "margin-top:12px" }, h("button", { class: "btn ghost", onclick: (e) => testGemini(e.target) }, "Test Gemini (save first)"), h("span", { class: "small mute" }, `Default: ${s.model}`)));
+  const src = h("div", { class: "card" }, h("h2", {}, "Job sources"),
+    h("div", { class: "small mute" }, "Company career pages are always searched. These add more."),
+    h("label", { style: "margin-top:12px;display:flex;gap:8px;align-items:center;color:var(--text)" }, feeds, "Remote job feeds (Remotive and We Work Remotely, at most every 3 hours)"),
+    field("Adzuna job API (free; adds Canada and Australia job boards)", h("div", { class: "grid2" }, a1, a2)),
+    h("div", { class: "small mute", style: "margin-top:6px" }, s.adzunaSet ? "Adzuna keys are saved." : "No Adzuna keys yet. Optional."));
+  const rules = h("div", { class: "card" }, h("h2", {}, "How your data is handled"),
+    h("ul", { class: "small", style: "margin:6px 0 0;padding-left:18px;line-height:1.8" },
+      h("li", {}, "Keys and your CV stay on this PC (Docker data folder)."),
+      h("li", {}, `Only the best ${s.aiTopN} jobs per search are sent to Google's AI, with the parts of your CV needed to score them.`),
+      h("li", {}, "Google's free tier may use prompts to improve its products outside the EU, UK and EEA. Use a paid key if that matters to you."),
+      h("li", {}, `Jobs older than ${s.maxAgeDays} days are rejected and expire.`),
+      h("li", {}, "Crawlboard never applies for you and never sends email. You press Send and Submit.")));
+  view.append(h("div", { class: "settings-grid" }, ai, h("div", {}, src, rules)));
+}
+
+async function renderCompanies() {
+  const view = $("#view"); view.replaceChildren();
+  const list = await api("/api/companies");
+  const links = h("textarea", { rows: 5, placeholder: "One per line, for example:\nhttps://boards.greenhouse.io/stripe\nhttps://jobs.lever.co/spotify | Spotify\nhttps://jobs.ashbyhq.com/notion" });
+  const out = h("div", { class: "small" });
+  if (lastAddMsg.length) { out.replaceChildren(...lastAddMsg.map((x) => h("div", { class: x.ok ? "notice good" : "notice bad" }, x.message))); lastAddMsg = []; }
+  view.append(h("div", { class: "card" }, h("h2", {}, "Company career pages (Greenhouse, Lever, Ashby)"),
+    h("div", { class: "small mute" }, "Crawlboard reads these companies' own job boards directly, so every job is live and the date is the employer's own."),
+    links, h("div", { class: "row", style: "margin-top:8px" },
+      h("button", { class: "btn", onclick: async () => { const r = await api("/api/companies", { method: "POST", body: { links: links.value } }); lastAddMsg = r.results; renderCompanies(); } }, "Add companies"),
+      h("button", { class: "btn ghost", onclick: async () => { const r = await api("/api/companies/seed", { method: "POST", body: {} }); lastAddMsg = [{ ok: r.added > 0, message: r.added ? `${r.added} starter companies added (ones you removed earlier are not re-added).` : "Nothing new to add: all starter companies are already in your list or were removed by you." }]; renderCompanies(); } }, "Add starter companies"),
+      h("button", { class: "btn ghost", onclick: async (e) => { e.target.disabled = true; e.target.textContent = "Testing…"; const r = await api("/api/companies/test", { method: "POST", body: {} }); alert(`${r.ok} of ${r.tested} boards work.\n` + Object.entries(r.by || {}).filter(([k]) => k !== "ok").map(([k, n]) => `${n} ${({ not_found: "do not exist (safe to remove)", busy: "were busy: press Test again later", too_large: "are too large", error: "gave an error" })[k] || k}`).join("\n")); renderCompanies(); } }, "Test all boards")), out));
+  const t = h("table", {}, h("thead", {}, h("tr", {}, ["Company", "System", "Board name", "Status", ""].map((x) => h("th", {}, x)))), h("tbody", {}, list.map((c) => h("tr", {}, h("td", {}, c.name), h("td", {}, c.ats), h("td", {}, c.token), h("td", {}, badge(({ ok: "ok", not_found: "board not found", busy: "busy, retry later", too_large: "too large", error: "error", untested: "untested" })[c.last_status] || c.last_status, c.last_status === "ok" ? "b-ok" : c.last_status === "not_found" ? "b-bad" : "b-warn")),
+    h("td", {}, h("button", { class: "btn ghost sm", onclick: async () => { await api(`/api/companies/${c.id}/toggle`, { method: "POST", body: {} }); renderCompanies(); } }, c.active ? "Pause" : "Resume"), " ", h("button", { class: "btn ghost sm", onclick: async () => { await api(`/api/companies/${c.id}`, { method: "DELETE" }); renderCompanies(); } }, "Remove"))))));
+  view.append(h("div", { class: "card" }, h("h2", {}, `${list.length} companies`), t));
+}
+
+async function renderAdd() {
+  const view = $("#view"); view.replaceChildren();
+  const f = {}; const i = (k, ph) => (f[k] = h("input", { placeholder: ph }));
+  f.description = h("textarea", { rows: 10, placeholder: "Paste the job description here" });
+  const lk = h("input", { placeholder: "https://... link to the job (company site, Remotive, etc.)" });
+  const sb = h("input", { placeholder: "Friend's name" }), sn = h("input", { placeholder: "What they said about it" });
+  const tx = h("textarea", { rows: 5, placeholder: "If the link needs a login (LinkedIn, Indeed, SEEK), paste the job text here instead" });
+  view.append(h("div", { class: "card" }, h("h2", {}, "Paste a job link"), h("div", { class: "small mute" }, "Crawlboard reads the page, pulls out the job, and gives it the full check, including Can I apply?. Uses your Gemini key once."),
+    field("Link", lk), field("Or paste the job text", tx), field("Shared by a friend? Their name (optional)", sb), field("Their note (optional)", sn),
+    h("div", { class: "row", style: "margin-top:10px" }, h("button", { class: "btn", onclick: async (e) => { e.target.disabled = true; e.target.textContent = "Reading…"; try { const r = await api("/api/jobs/from-link", { method: "POST", body: { url: lk.value, text: tx.value, sharedBy: sb.value, sharedNote: sn.value } }); tab = "jobs"; await refresh(); openJob(r.id); } catch (er) { alert(er.message); e.target.disabled = false; e.target.textContent = "Read this job"; } } }, "Read this job"))));
+  view.append(h("div", { class: "card" }, h("h2", {}, "Or fill in the details yourself"), h("div", { class: "grid2" }, field("Job title", i("title")), field("Company", i("employer")), field("Location", i("location")), field("Country", i("country", "Canada / Australia / UAE")), field("Link to the job", i("url")), field("Date posted (optional)", Object.assign(i("postedAt"), { type: "date" }))), field("Description", f.description),
+    h("div", { class: "grid2" }, field("Shared by a friend (optional)", i("sharedBy", "Friend's name")), field("Their note (optional)", i("sharedNote", "What they said about it"))),
+    h("div", { class: "row", style: "margin-top:10px" }, h("button", { class: "btn", onclick: async () => { try { const body = {}; for (const [k, el] of Object.entries(f)) body[k] = el.value; const r = await api("/api/jobs/manual", { method: "POST", body }); tab = "jobs"; await refresh(); openJob(r.id); } catch (e) { alert(e.message); } } }, "Add to my shortlist"))));
+}
+
+async function renderLog() {
+  const view = $("#view"); view.replaceChildren();
+  const ev = await api("/api/events");
+  view.append(h("div", { class: "card" }, h("h2", {}, "Event log (latest 200)"), h("div", { class: "row" }, h("a", { class: "btn ghost sm", href: "/api/export/events.csv" }, "Download all events (CSV)"), h("a", { class: "btn ghost sm", href: "/api/export/jobs.csv" }, "Download all jobs (CSV)")),
+    h("table", {}, h("thead", {}, h("tr", {}, ["When", "Event", "Details"].map((x) => h("th", {}, x)))), h("tbody", {}, ev.map((e) => h("tr", {}, h("td", { class: "small" }, new Date(e.ts).toLocaleString()), h("td", {}, e.type), h("td", { class: "small mute" }, e.detail)))))));
+}
+
+const RENDER = { today: renderToday, jobs: renderJobs, add: renderAdd, companies: renderCompanies, profile: renderProfile, settings: renderSettings, log: renderLog, friends: renderFriends };
+const _rp = renderProfile; RENDER.profile = async () => { await _rp(); await drawPlaces(); };
+function drawTabs() { $("#tabs").replaceChildren(...TABS.map(([k, l]) => h("button", { class: tab === k ? "on" : "", onclick: () => { tab = k; $("#drawer").hidden = true; refresh(); } }, l))); }
+async function refresh() { status = await api("/api/status"); const v = $("#ver"); if (v && status.version) v.textContent = `v${status.version}`; drawTabs(); await RENDER[tab](); }
+function poll() {
+  clearInterval(timer);
+  timer = setInterval(async () => {
+    try {
+      status = await api("/api/status");
+      if (tab === "today") { if (status.run.running && progressEl && progressEl.isConnected) progressEl.update(status.run); else await renderToday(); }
+      if (!status.run.running) clearInterval(timer);
+    } catch { /* try again on the next tick */ }
+  }, 1500);
+}
+refresh().then(() => { if (status.run.running) poll(); });
+
+// ---------- Share a job with a friend (opens YOUR Gmail or email app; Crawlboard sends nothing) ----------
+async function openShare(j) {
+  const dr = $("#drawer"); dr.hidden = false; dr.replaceChildren();
+  const friends = await api("/api/friends");
+  const sel = h("select", {}, h("option", { value: "" }, "Choose a friend…"), friends.map((f) => h("option", { value: f.id }, `${f.name} (${f.email})`)));
+  const em = h("input", { type: "email", placeholder: "or type an email address" });
+  const note = h("textarea", { rows: 3, maxlength: 600, placeholder: "Add a personal note (optional)" });
+  const pre = h("pre", { class: "doc" }, "");
+  const gmail = h("a", { class: "btn", target: "_blank", rel: "noopener noreferrer" }, "Open Gmail draft");
+  const mail = h("a", { class: "btn ghost", target: "_blank", rel: "noopener noreferrer" }, "Open in my email app");
+  const copy = h("button", { class: "btn ghost", type: "button" }, "Copy message");
+  let last = null, t;
+  const draw = async () => {
+    try { last = await api(`/api/jobs/${encodeURIComponent(j.id)}/share-draft`, { method: "POST", body: { friendId: sel.value || undefined, email: em.value, note: note.value } }); } catch (e) { pre.textContent = e.message; return; }
+    pre.textContent = `To: ${last.to || "(you choose in your email app)"}\nSubject: ${last.subject}\n\n${last.body}`;
+    gmail.href = last.gmailUrl; mail.href = last.mailtoUrl;
+  };
+  const later = () => { clearTimeout(t); t = setTimeout(draw, 300); };
+  sel.addEventListener("change", later); em.addEventListener("input", later); note.addEventListener("input", later);
+  copy.addEventListener("click", () => last && copyText(last.body, copy));
+  dr.append(h("div", { class: "row" }, h("h2", { class: "grow" }, "Share this job"), h("button", { class: "btn ghost sm", onclick: () => openJob(j.id) }, "Back")),
+    h("div", { class: "mute" }, `${j.title} at ${j.employer}`),
+    h("div", { class: "notice good", style: "margin:12px 0" }, h("b", {}, "What is shared: "), "only the job title, company, place and the posting link, plus your note. Your CV, score and “Can I apply?” verdict are never included. You press Send yourself. Tip: use your personal email, not your work account."),
+    field("To", sel), field("", em), field("Your note", note), h("h3", {}, "Preview"), pre, h("div", { class: "row" }, gmail, mail, copy),
+    h("div", { class: "small mute", style: "margin-top:8px" }, "No friends yet? Add them on the Friends page, or just type an email above."));
+  await draw();
+}
+
+async function renderFriends() {
+  const view = $("#view"); view.replaceChildren();
+  const list = await api("/api/friends");
+  const nm = h("input", { placeholder: "Friend's name" }), em = h("input", { type: "email", placeholder: "friend@example.com" });
+  const add = async () => { try { await api("/api/friends", { method: "POST", body: { name: nm.value, email: em.value } }); renderFriends(); } catch (e) { alert(e.message); } };
+  view.append(h("div", { class: "head" }, h("div", { class: "grow" }, h("h1", {}, "Friends"), h("div", { class: "mute" }, "People you share jobs with. Stored only on this PC."))));
+  view.append(h("div", { class: "card" }, h("h2", {}, "Add a friend"), h("div", { class: "grid2" }, field("Name", nm), field("Email", em)),
+    h("div", { class: "row", style: "margin-top:10px" }, h("button", { class: "btn", onclick: add }, "Add friend")),
+    h("div", { class: "small mute", style: "margin-top:8px" }, "Their email is only used to fill the “To” box of your own Gmail or email draft. Crawlboard never sends anything and never contacts your friends.")));
+  const c = h("div", { class: "card" }, h("h2", {}, `Your friends (${list.length})`));
+  if (!list.length) c.append(h("div", { class: "mute" }, "Nobody yet. Open any job and press “Share with a friend” once you have added someone."));
+  else c.append(h("table", {}, h("thead", {}, h("tr", {}, ["Name", "Email", ""].map((x) => h("th", {}, x)))), h("tbody", {}, list.map((f) => h("tr", {}, h("td", {}, f.name), h("td", {}, f.email), h("td", {}, h("button", { class: "btn ghost sm", onclick: async () => { if (confirm(`Remove ${f.name}?`)) { await api(`/api/friends/${f.id}`, { method: "DELETE" }); renderFriends(); } } }, "Remove")))))));
+  view.append(c);
+}
