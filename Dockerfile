@@ -1,20 +1,21 @@
-FROM node:22-slim AS build
+FROM rust:1-slim AS build
 WORKDIR /app
-COPY package.json package-lock.json* ./
-RUN npm install
-COPY tsconfig.json ./
+COPY Cargo.toml Cargo.lock ./
 COPY src ./src
-COPY test ./test
-RUN npm run build
-
-FROM node:22-slim
-WORKDIR /app
-ENV NODE_ENV=production
-COPY package.json package-lock.json* ./
-RUN npm install --omit=dev && npm cache clean --force
-COPY --from=build /app/dist ./dist
 COPY public ./public
-RUN mkdir -p /app/data && chown -R node:node /app
-USER node
+RUN cargo build --release
+
+FROM debian:bookworm-slim
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates \
+    && rm -rf /var/lib/apt/lists/* \
+    && useradd --system --uid 10001 --create-home crawlboard \
+    && mkdir -p /app/data/logs \
+    && chown -R crawlboard:crawlboard /app
+WORKDIR /app
+COPY --from=build /app/target/release/crawlboard /usr/local/bin/crawlboard
+ENV DATA_DIR=/app/data
+ENV PORT=3010
+ENV CRAWLBOARD_INTERNAL_BIND=0.0.0.0
+USER crawlboard
 EXPOSE 3010
-CMD ["node", "dist/server.js"]
+ENTRYPOINT ["/usr/local/bin/crawlboard"]

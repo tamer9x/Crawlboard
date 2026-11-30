@@ -1,0 +1,1150 @@
+{
+  "metadata": {
+    "description": "Curated Canadian Atlantic Immigration Program employer matches. Verify current eligibility against the relevant government list.",
+    "sources": [
+      "https://www.gov.nl.ca/immigration/immigrating-to-newfoundland-and-labrador/atlantic-immigration-program/designated-employers/"
+    ],
+    "retrieved": "2026-11-26"
+  },
+  "lists": [
+    {
+      "id": "ca-nl-aip",
+      "country": "Canada",
+      "label": "AIP-designated employer (Newfoundland and Labrador)",
+      "locationHints": [
+        "newfoundland",
+        "labrador",
+        ", nl",
+        " nl,",
+        "st. john",
+        "st john",
+        "mount pearl",
+        "corner brook",
+        "gander",
+        "paradise",
+        "goose bay"
+      ],
+      "entries": [
+        {
+          "name": "Strobel TEK",
+          "city": "St. John's"
+        },
+        {
+          "name": "Cyno",
+          "city": "St. John's"
+        },
+        {
+          "name": "Avalon Holographics",
+          "city": "St. John's"
+        },
+        {
+          "name": "Avalon Laboratories",
+          "aliases": [
+            "Avalon Labs"
+          ],
+          "city": "St. John's"
+        },
+        {
+          "name": "Beaufort Solutions",
+          "city": "St. John's"
+        },
+        {
+          "name": "Bluedrop ISM",
+          "aliases": [
+            "Bluedrop"
+          ],
+          "city": "St. John's"
+        },
+        {
+          "name": "CIMA+",
+          "aliases": [
+            "CIMA Canada"
+          ],
+          "city": "St. John's"
+        },
+        {
+          "name": "ClearRisk",
+          "aliases": [
+            "Clear Risk"
+          ],
+          "city": "St. John's"
+        },
+        {
+          "name": "CoLab Software",
+          "aliases": [
+            "CoLab"
+          ],
+          "city": "St. John's"
+        },
+        {
+          "name": "Corner Brook Pulp and Paper",
+          "city": "Corner Brook"
+        },
+        {
+          "name": "EcoBloc",
+          "city": "St. John's"
+        },
+        {
+          "name": "Empowered Homes",
+          "city": "St. John's"
+        },
+        {
+          "name": "Genoa Design International",
+          "aliases": [
+            "Genoa Design"
+          ],
+          "city": "Mount Pearl"
+        },
+        {
+          "name": "The Cahill Group",
+          "aliases": [
+            "G.J. Cahill",
+            "GJ Cahill"
+          ],
+          "city": "St. John's"
+        },
+        {
+          "name": "NorthStar Payroll",
+          "aliases": [
+            "GET Payroll Solutions"
+          ],
+          "city": "St. John's"
+        },
+        {
+          "name": "Greenfoot Energy Solutions",
+          "city": "Newfoundland"
+        },
+        {
+          "name": "Greenwood Services",
+          "city": "Mount Pearl"
+        },
+        {
+          "name": "Hyde Park Homes",
+          "city": "St. John's"
+        },
+        {
+          "name": "HW Consulting and Property Management",
+          "aliases": [
+            "HW Consulting"
+          ],
+          "city": "St. John's"
+        },
+        {
+          "name": "JAC",
+          "aliases": [
+            "John Atkins Marketing"
+          ],
+          "city": "Mount Pearl"
+        },
+        {
+          "name": "K&D Pratt Group",
+          "aliases": [
+            "K&D Pratt"
+          ],
+          "city": "Mount Pearl"
+        },
+        {
+          "name": "Karwood Engineering",
+          "city": "Paradise"
+        },
+        {
+          "name": "Kraken Robotics",
+          "aliases": [
+            "Kraken Robotic"
+          ],
+          "city": "Mount Pearl"
+        },
+        {
+          "name": "Mxpert",
+          "aliases": [
+            "MechMonkey Solutions"
+          ],
+          "city": "St. John's"
+        },
+        {
+          "name": "Nasdaq",
+          "aliases": [
+            "Nasdaq Canada"
+          ],
+          "city": "St. John's"
+        },
+        {
+          "name": "Orange Beans Villa Development",
+          "city": "St. John's"
+        },
+        {
+          "name": "Orcintech",
+          "aliases": [
+            "Orcinus Technologies"
+          ],
+          "city": "St. John's"
+        },
+        {
+          "name": "Other Ocean",
+          "aliases": [
+            "Other Ocean Interactive"
+          ],
+          "city": "St. John's"
+        },
+        {
+          "name": "PAL Aerospace",
+          "aliases": [
+            "PAL Technical Services"
+          ],
+          "city": "St. John's"
+        },
+        {
+          "name": "PAL Airlines",
+          "city": "St. John's"
+        },
+        {
+          "name": "PolyUnity",
+          "city": "St. John's"
+        },
+        {
+          "name": "Pomerleau",
+          "city": "St. John's"
+        },
+        {
+          "name": "Sift Med",
+          "city": "St. John's"
+        },
+        {
+          "name": "Solace Power",
+          "city": "Mount Pearl"
+        },
+        {
+          "name": "trophi.ai",
+          "aliases": [
+            "Telem61 Software"
+          ],
+          "city": "St. John's"
+        },
+        {
+          "name": "Verafin",
+          "aliases": [
+            "Verafin Solutions"
+          ],
+          "city": "St. John's"
+        },
+        {
+          "name": "Vision33",
+          "city": "St. John's"
+        },
+        {
+          "name": "Adorify Analytics",
+          "city": "St. John's"
+        },
+        {
+          "name": "Advance Plus Tech Solutions",
+          "city": "Mount Pearl"
+        },
+        {
+          "name": "ABM Integrated Solutions",
+          "aliases": [
+            "ABM Systems"
+          ],
+          "city": "St. John's"
+        },
+        {
+          "name": "Scotia Recycling",
+          "city": "St. John's"
+        },
+        {
+          "name": "Waterwerks Agency",
+          "aliases": [
+            "Waterwerks Communications"
+          ],
+          "city": "St. John's"
+        },
+        {
+          "name": "Community Sector Council Newfoundland and Labrador",
+          "aliases": [
+            "Community Sector Council"
+          ],
+          "city": "St. John's"
+        },
+        {
+          "name": "Work Global Canada",
+          "city": "St. John's"
+        },
+        {
+          "name": "NLCC Service Group",
+          "city": "St. John's"
+        },
+        {
+          "name": "Pride Pak Canada",
+          "aliases": [
+            "Pride Pak"
+          ],
+          "city": "Paradise"
+        },
+        {
+          "name": "Tacora Resources",
+          "city": "Wabush"
+        },
+        {
+          "name": "FireFly Metals",
+          "city": "Baie Verte"
+        },
+        {
+          "name": "Rambler Metals and Mining",
+          "aliases": [
+            "Rambler Metals"
+          ],
+          "city": "Baie Verte"
+        },
+        {
+          "name": "GardaWorld",
+          "aliases": [
+            "Garda Canada Security"
+          ],
+          "city": "St. John's"
+        },
+        {
+          "name": "Day & Ross",
+          "city": "Corner Brook"
+        },
+        {
+          "name": "Enterprise Rent-A-Car",
+          "aliases": [
+            "Enterprises Rent A Car Canada"
+          ],
+          "city": "St. John's"
+        },
+        {
+          "name": "J.D. Irving",
+          "aliases": [
+            "JD Irving",
+            "Ken Building Supplies"
+          ],
+          "city": "Newfoundland"
+        },
+        {
+          "name": "Sysco Canada",
+          "aliases": [
+            "Sysco"
+          ],
+          "city": "Mount Pearl"
+        },
+        {
+          "name": "Walmart Canada",
+          "aliases": [
+            "Walmart"
+          ],
+          "city": "St. John's"
+        },
+        {
+          "name": "Memorial University",
+          "aliases": [
+            "Memorial University of Newfoundland"
+          ],
+          "city": "St. John's"
+        },
+        {
+          "name": "Government of Newfoundland and Labrador",
+          "aliases": [
+            "Government of NL",
+            "Office of the Chief Information Officer",
+            "Digital Government and Service NL"
+          ],
+          "city": "St. John's"
+        },
+        {
+          "name": "Central Health",
+          "aliases": [
+            "Central Health Integrated Health Authority"
+          ],
+          "city": "Grand Falls-Windsor"
+        },
+        {
+          "name": "Western Health",
+          "city": "Corner Brook"
+        },
+        {
+          "name": "Labrador-Grenfell Health",
+          "aliases": [
+            "Labrador Grenfell Health"
+          ],
+          "city": "Labrador"
+        },
+        {
+          "name": "Newfoundland and Labrador Health Services",
+          "aliases": [
+            "NL Health Services"
+          ],
+          "city": "St. John's"
+        },
+        {
+          "name": "Newfoundland and Labrador Credit Union",
+          "aliases": [
+            "NLCU"
+          ],
+          "city": "Corner Brook"
+        },
+        {
+          "name": "Public Service Credit Union",
+          "city": "St. John's"
+        },
+        {
+          "name": "RMS Pope",
+          "city": "St. John's"
+        },
+        {
+          "name": "Hunt's Logistics",
+          "aliases": [
+            "Hunt's Transport"
+          ],
+          "city": "St. John's"
+        },
+        {
+          "name": "RelyOn Nutec",
+          "city": "Mount Pearl"
+        }
+      ]
+    },
+    {
+      "id": "ca-ns-aip",
+      "country": "Canada",
+      "label": "AIP-designated employer (Nova Scotia)",
+      "locationHints": [
+        "nova scotia",
+        ", ns",
+        " ns,",
+        "halifax",
+        "dartmouth",
+        "sydney",
+        "truro",
+        "cape breton",
+        "bedford",
+        "antigonish",
+        "bridgewater",
+        "yarmouth"
+      ],
+      "entries": [
+        {
+          "name": "Northern Business Intelligence"
+        },
+        {
+          "name": "Frontier Technologies"
+        },
+        {
+          "name": "Parsons ICF Construction"
+        },
+        {
+          "name": "Harbourside Engineering Consultants"
+        },
+        {
+          "name": "ABM Integrated Solutions",
+          "aliases": [
+            "ABM SYSTEMS LIMITED SYSTÈMES ABM LIMITÉE"
+          ]
+        },
+        {
+          "name": "Actemium",
+          "aliases": [
+            "ADM Systems Engineering Ltd."
+          ]
+        },
+        {
+          "name": "AGAT Laboratories",
+          "aliases": [
+            "AGAT Laboratories Ltd."
+          ]
+        },
+        {
+          "name": "Agropur Dairy Cooperative"
+        },
+        {
+          "name": "AKSO Marine Biotech",
+          "aliases": [
+            "AKSO Marine Biotech"
+          ]
+        },
+        {
+          "name": "Alentic Microscience Inc."
+        },
+        {
+          "name": "Atlantic Lottery Corporation"
+        },
+        {
+          "name": "Atlantic Shield Insurance & Financial Inc."
+        },
+        {
+          "name": "Avrion Battery Labs",
+          "aliases": [
+            "AVRION BATTERY LABS INC."
+          ]
+        },
+        {
+          "name": "Baker Tilly Nova Scotia"
+        },
+        {
+          "name": "resulta",
+          "aliases": [
+            "Barscope Interactive Data Systems Incorporated"
+          ]
+        },
+        {
+          "name": "BioVectra Inc.",
+          "aliases": [
+            "BioVectra Inc."
+          ]
+        },
+        {
+          "name": "Blender Networks Inc."
+        },
+        {
+          "name": "Blue Ocean Contact Centers Inc."
+        },
+        {
+          "name": "Bureau Veritas Canada Inc."
+        },
+        {
+          "name": "Cabco Communications Group",
+          "aliases": [
+            "Cabco Research Limited"
+          ]
+        },
+        {
+          "name": "Cabot Manufacturing ULC"
+        },
+        {
+          "name": "CME",
+          "aliases": [
+            "Canadian Maritime Engineering Ltd"
+          ]
+        },
+        {
+          "name": "Canadian Red Cross Society"
+        },
+        {
+          "name": "Candid Global Technologies Inc."
+        },
+        {
+          "name": "Cape Breton University",
+          "aliases": [
+            "Cape Breton University"
+          ]
+        },
+        {
+          "name": "Cape Breton Credit Union Ltd"
+        },
+        {
+          "name": "CBCL Limited"
+        },
+        {
+          "name": "Charger Global Logistics Canada Ltd."
+        },
+        {
+          "name": "Clearwater Seafoods LTD"
+        },
+        {
+          "name": "Cogswell Engineering Ltd",
+          "aliases": [
+            "Cogswell Engineering Ltd"
+          ]
+        },
+        {
+          "name": "Compass Group Canada Ltd."
+        },
+        {
+          "name": "Concentrix",
+          "aliases": [
+            "Concentrix Technologies Services ULC"
+          ]
+        },
+        {
+          "name": "Concertia Technologies Inc."
+        },
+        {
+          "name": "Dalhousie University"
+        },
+        {
+          "name": "Day and Ross Inc"
+        },
+        {
+          "name": "Deprolabs",
+          "aliases": [
+            "Deprolabs Technology Inc."
+          ]
+        },
+        {
+          "name": "Dura-Tech",
+          "aliases": [
+            "Dura-Tech Industrial & Marine Limited"
+          ]
+        },
+        {
+          "name": "EastPoint",
+          "aliases": [
+            "EastPoint Engineering Limited"
+          ]
+        },
+        {
+          "name": "EcoMarine Technologies Inc."
+        },
+        {
+          "name": "Efficiency One"
+        },
+        {
+          "name": "Emera Energy Inc."
+        },
+        {
+          "name": "Emera Incorporated"
+        },
+        {
+          "name": "Enginuity Inc"
+        },
+        {
+          "name": "Englobe",
+          "aliases": [
+            "Englobe Corp."
+          ]
+        },
+        {
+          "name": "EXP",
+          "aliases": [
+            "EXP Services Inc."
+          ]
+        },
+        {
+          "name": "Endeavour Solutions",
+          "aliases": [
+            "Endeavour Solutions Inc."
+          ]
+        },
+        {
+          "name": "Fundmetric Incorporated"
+        },
+        {
+          "name": "GFL Environmental Inc."
+        },
+        {
+          "name": "GSTS",
+          "aliases": [
+            "Global Spatial Technology Solutions Inc."
+          ]
+        },
+        {
+          "name": "Gordon Food Service"
+        },
+        {
+          "name": "St. Francis Xavier University",
+          "aliases": [
+            "Governors of Saint Francis Xavier University"
+          ]
+        },
+        {
+          "name": "Greenfoot Energy Consultants",
+          "aliases": [
+            "Greenfoot Energy Solutions, Inc."
+          ]
+        },
+        {
+          "name": "Halifax Port Authority"
+        },
+        {
+          "name": "Halifax Regional Municipality"
+        },
+        {
+          "name": "Halifax Partnership",
+          "aliases": [
+            "Halifax Regional Business Community Econ Dev Assoc"
+          ]
+        },
+        {
+          "name": "Hanatech Inc."
+        },
+        {
+          "name": "HANATECH IoT Inc"
+        },
+        {
+          "name": "IG Wealth Management",
+          "aliases": [
+            "IG Halifax Office Division 41"
+          ]
+        },
+        {
+          "name": "IMP Group International Inc."
+        },
+        {
+          "name": "IMP Solutions",
+          "aliases": [
+            "IMP Solutions, a Division of IMP Group Limited"
+          ]
+        },
+        {
+          "name": "I.M.P. Aerospace and Defence",
+          "aliases": [
+            "I.M.P. GROUP LIMITED"
+          ]
+        },
+        {
+          "name": "INTERTALK CRITICAL INFORMATION SYSTEMS INC."
+        },
+        {
+          "name": "Introhive Services Inc.",
+          "aliases": [
+            "Introhive Services Inc."
+          ]
+        },
+        {
+          "name": "Invest Nova Scotia"
+        },
+        {
+          "name": "Irving Shipbuilding Inc."
+        },
+        {
+          "name": "IT INTERNATIONAL TELECOM CANADA INC."
+        },
+        {
+          "name": "IWK Health Centre"
+        },
+        {
+          "name": "J.D. Irving, Limited"
+        },
+        {
+          "name": "Jonas Software Solutions"
+        },
+        {
+          "name": "Kinduct Technologies Inc."
+        },
+        {
+          "name": "Loblaws Inc"
+        },
+        {
+          "name": "Marine Thinking"
+        },
+        {
+          "name": "Medavie Blue Cross",
+          "aliases": [
+            "Medavie Inc."
+          ]
+        },
+        {
+          "name": "Casino Nova Scotia",
+          "aliases": [
+            "Metropolitan Entertainment Group"
+          ]
+        },
+        {
+          "name": "Michelin North America Inc."
+        },
+        {
+          "name": "MUFG Fund Services Limited"
+        },
+        {
+          "name": "Mount Saint Vincent University"
+        },
+        {
+          "name": "MOBIA Technology Innovations",
+          "aliases": [
+            "MOBIA Technology Innovations Incorporated"
+          ]
+        },
+        {
+          "name": "Nautel Limited"
+        },
+        {
+          "name": "Nedtek Computer Solutions Inc."
+        },
+        {
+          "name": "Ness Canada Inc."
+        },
+        {
+          "name": "Nova Scotia Community College"
+        },
+        {
+          "name": "Nova Scotia Health",
+          "aliases": [
+            "Nova Scotia Health Authority"
+          ]
+        },
+        {
+          "name": "NSIESO",
+          "aliases": [
+            "Nova Scotia Independent Energy System Operator"
+          ]
+        },
+        {
+          "name": "Nova Scotia Power",
+          "aliases": [
+            "Nova Scotia Power Inc"
+          ]
+        },
+        {
+          "name": "Ocean Contractors Limited"
+        },
+        {
+          "name": "Ocean Sonics",
+          "aliases": [
+            "Ocean Sonics Ltd"
+          ]
+        },
+        {
+          "name": "OTS",
+          "aliases": [
+            "Offshore Technologies Services Ltd"
+          ]
+        },
+        {
+          "name": "Opus Fund Services Limited"
+        },
+        {
+          "name": "PMC Energy Limited"
+        },
+        {
+          "name": "Pomerleau",
+          "aliases": [
+            "Pomerleau Inc."
+          ]
+        },
+        {
+          "name": "Port of Sydney Development Corporation"
+        },
+        {
+          "name": "Protocase",
+          "aliases": [
+            "Protocase II Incorporated"
+          ]
+        },
+        {
+          "name": "Public Service Commission",
+          "aliases": [
+            "Province of Nova Scotia"
+          ]
+        },
+        {
+          "name": "ReelData Inc"
+        },
+        {
+          "name": "REDspace Inc."
+        },
+        {
+          "name": "Rimot",
+          "aliases": [
+            "Rimot.io Inc."
+          ]
+        },
+        {
+          "name": "Sensor Technology Ltd."
+        },
+        {
+          "name": "SGS Halifax",
+          "aliases": [
+            "SGS Saint John Diving ULC"
+          ]
+        },
+        {
+          "name": "SHM Canada",
+          "aliases": [
+            "SHM Canada Consulting Limited"
+          ]
+        },
+        {
+          "name": "Sobeys Capital Incorporated"
+        },
+        {
+          "name": "SolutionInc",
+          "aliases": [
+            "SolutionInc Limited"
+          ]
+        },
+        {
+          "name": "Spiri Robotics, Inc."
+        },
+        {
+          "name": "Stelia North America",
+          "aliases": [
+            "Stelia Aerospace North America Inc."
+          ]
+        },
+        {
+          "name": "SYSCO CANADA, INC."
+        },
+        {
+          "name": "Telecon Inc."
+        },
+        {
+          "name": "Ubisoft Halifax Mobile",
+          "aliases": [
+            "Ubisoft Divertissement Inc."
+          ]
+        },
+        {
+          "name": "Ultra Maritime",
+          "aliases": [
+            "ULTRA ELECTRONICS MARITIME SYSTEMS INC."
+          ]
+        },
+        {
+          "name": "Verge Technologies Inc."
+        },
+        {
+          "name": "Verb Interactive Inc."
+        },
+        {
+          "name": "WSP",
+          "aliases": [
+            "WSP CANADA INC."
+          ]
+        },
+        {
+          "name": "Wal-mart Canada Corp."
+        },
+        {
+          "name": "Xeos Technologies",
+          "aliases": [
+            "Xeos Technologies Inc."
+          ]
+        },
+        {
+          "name": "The YMCA of Greater Halifax Dartmouth"
+        },
+        {
+          "name": "Kal Tire, a corporate partnership"
+        },
+        {
+          "name": "Rexel Atlantic",
+          "aliases": [
+            "Rexel Canada Electrical Inc."
+          ]
+        },
+        {
+          "name": "Social Navigator Inc"
+        },
+        {
+          "name": "Travana Networks Ltd."
+        },
+        {
+          "name": "Transform Electric Limited"
+        }
+      ]
+    },
+    {
+      "id": "ca-nb-aip",
+      "country": "Canada",
+      "label": "AIP-designated employer (New Brunswick)",
+      "locationHints": [
+        "new brunswick",
+        ", nb",
+        " nb,",
+        "moncton",
+        "fredericton",
+        "saint john",
+        "dieppe",
+        "bathurst",
+        "miramichi",
+        "edmundston",
+        "riverview",
+        "campbellton"
+      ],
+      "entries": [
+        {
+          "name": "A&J Hanna Construction Ltd"
+        },
+        {
+          "name": "Agropur Cooperative"
+        },
+        {
+          "name": "Alcool NB Liquor"
+        },
+        {
+          "name": "Apex Industries Inc"
+        },
+        {
+          "name": "Arsenault Bros. Construction Ltd"
+        },
+        {
+          "name": "Atlantic Lottery Corporation"
+        },
+        {
+          "name": "Avant Garde Construction and Management Inc"
+        },
+        {
+          "name": "AVL construction Group Inc."
+        },
+        {
+          "name": "Beaubear Credit Union"
+        },
+        {
+          "name": "Bicom Systems Limited"
+        },
+        {
+          "name": "Brunswick Engineering and Consulting Inc."
+        },
+        {
+          "name": "Bulletproof Solutions, ULC"
+        },
+        {
+          "name": "CBCL Limited"
+        },
+        {
+          "name": "City of Fredericton"
+        },
+        {
+          "name": "Compass Geomatics Ltd."
+        },
+        {
+          "name": "Computer Generated Solutions Canada Ltd"
+        },
+        {
+          "name": "Concentrix Technologies Services Limited"
+        },
+        {
+          "name": "Cvent Canada Inc."
+        },
+        {
+          "name": "Day & Ross Inc"
+        },
+        {
+          "name": "Difenda"
+        },
+        {
+          "name": "Englobe Corp"
+        },
+        {
+          "name": "EXP Services Inc."
+        },
+        {
+          "name": "Fundy Engineering"
+        },
+        {
+          "name": "Frontier Technologies"
+        },
+        {
+          "name": "Government of New Brunswick",
+          "aliases": [
+            "Department of Health",
+            "GNB"
+          ]
+        },
+        {
+          "name": "Greenfoot Energy Solutions, Inc."
+        },
+        {
+          "name": "Greystone Energy Systems Inc."
+        },
+        {
+          "name": "IGT Canada Solutions ULC"
+        },
+        {
+          "name": "Innovatia Inc."
+        },
+        {
+          "name": "Introhive"
+        },
+        {
+          "name": "Irving Pulp & Paper"
+        },
+        {
+          "name": "ISI Innovative Solutions Inc."
+        },
+        {
+          "name": "J.D. Irving",
+          "aliases": [
+            "Information Technology Division",
+            "JD Irving"
+          ]
+        },
+        {
+          "name": "Marine Thinking Inc"
+        },
+        {
+          "name": "Maritime Paper Products Limited Partnership"
+        },
+        {
+          "name": "McCain Foods Limited"
+        },
+        {
+          "name": "MCW Consultants Ltd."
+        },
+        {
+          "name": "Medavie Blue Cross"
+        },
+        {
+          "name": "Medavie Health Services New Brunswick"
+        },
+        {
+          "name": "MOBIA Technology Innovations"
+        },
+        {
+          "name": "NB Research and Productivity Council"
+        },
+        {
+          "name": "Nordia"
+        },
+        {
+          "name": "Nurturing Technologies"
+        },
+        {
+          "name": "Ocean Steel & Construction Ltd."
+        },
+        {
+          "name": "Omics Software Inc"
+        },
+        {
+          "name": "Organigram Holdings Inc"
+        },
+        {
+          "name": "PMC Energy Ltd"
+        },
+        {
+          "name": "PLC Fire Safety Engineering",
+          "aliases": [
+            "Professional Loss Control Inc."
+          ]
+        },
+        {
+          "name": "R.A.P Technologies Incorporated"
+        },
+        {
+          "name": "Sedin Technologies Corp"
+        },
+        {
+          "name": "SGS Saint John Diving"
+        },
+        {
+          "name": "Skillsoft Canada Ltd."
+        },
+        {
+          "name": "Snap Accounts Payable Corporation"
+        },
+        {
+          "name": "Stingray"
+        },
+        {
+          "name": "Sysco Canada Inc."
+        },
+        {
+          "name": "The Co-operators Moncton, Mountain Rd"
+        },
+        {
+          "name": "United General Insurance Corporation"
+        },
+        {
+          "name": "Université de Moncton"
+        },
+        {
+          "name": "Vestcor Inc."
+        },
+        {
+          "name": "Venn Innovation Inc"
+        },
+        {
+          "name": "Walmart Canada International, ULC"
+        },
+        {
+          "name": "WebAMG Canada ULC"
+        },
+        {
+          "name": "Wentech Solutions Inc"
+        },
+        {
+          "name": "Collège communautaire du Nouveau-Brunswick"
+        }
+      ]
+    }
+  ]
+}

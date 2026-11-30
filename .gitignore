@@ -1,5 +1,6 @@
 node_modules
 dist
-data
+target
+/data/
 .env*
 !.env.example

@@ -1,8 +1,10 @@
 # Crawlboard
 
-Crawlboard is a private, local job-search dashboard for remote, onsite, and visa-sponsoring roles across predefined regions.
+Crawlboard is a private, local-first job-search assistant for people looking for work and the agents who support their search. Keep a searchable shortlist, discover roles from company career pages and selected job feeds, and organize applications around your skills, preferred titles, locations, and work authorization.
 
-It searches company career pages and selected public feeds, applies your profile's title and location preferences, flags possible sponsorship and safety issues, scores matches, and prepares application documents. It never submits an application or sends email.
+The dashboard helps you review job listings, identify possible sponsorship or safety concerns, score matches, track application stages and reminders, prepare application documents, and share job drafts. You stay in control: Crawlboard does not apply for jobs or send email. Review every listing and AI-generated document yourself.
+
+The backend is written in Rust, the existing JavaScript dashboard is retained, and SQLite stores your local profile and job-search data. The dashboard assets are embedded in the server executable.
 
 ## Screenshots
 
@@ -20,15 +22,14 @@ The following owner-provided screenshots show an earlier dashboard iteration and
 
 ## Run locally
 
-Requirements: Node.js 20+.
+Requirements: Rust 1.85 or newer. Copy `.env.example` to `.env`, then set your own login and any optional API keys. `.env` is ignored by Git.
 
-```powers
-npm install
+```powershell
 Copy-Item .env.example .env
-npm run dev
+cargo run --release
 ```
 
-Open `http://localhost:3010`. Set `CRAWLBOARD_USER` and `CRAWLBOARD_PASSWORD` in `.env` to enable login.
+Open `http://localhost:3010`. The release executable is created at `target/release/crawlboard` (or `target/release/crawlboard.exe` on Windows). Your profile, settings, jobs, and event log are stored under `data/`.
 
 ## Run with Docker
 
@@ -37,13 +38,10 @@ Copy-Item .env.example .env
 docker compose up -d --build
 ```
 
-Open `http://localhost:3010`.
+Open `http://localhost:3010`. Docker binds to `127.0.0.1` by default. Keep it local unless you deliberately configure a secure remote deployment and set both `CRAWLBOARD_USER` and `CRAWLBOARD_PASSWORD`.
 
-## Commands
+## Data and privacy
 
-- `npm test` - run the test suite
-- `npm run typecheck` - check TypeScript
-- `npm run build` - compile the server
-- `npm start` - run the compiled server
-Profile, job, and settings data is stored in the local `data` directory.
-Profile, job, and settings data is stored in the local `data` directory.
+- API keys and profile data are kept in the local SQLite database or provided through environment variables; never commit `.env` or your `data/` directory.
+- If `data/flexiops.db` exists and `data/crawlboard.db` does not, Crawlboard continues using the existing database and adds missing columns without deleting its records.
+- `cargo test` runs the Rust unit tests; `cargo fmt --check` checks formatting; `cargo build --release` builds the standalone server executable.
