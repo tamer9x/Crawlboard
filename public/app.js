@@ -422,7 +422,7 @@ async function openShare(j) {
   const copy = h("button", { class: "btn ghost", type: "button" }, "Copy message");
   let last = null, t;
   const draw = async () => {
-    try { last = await api(`/api/jobs/${encodeURIComponent(j.id)}/share-draft`, { method: "POST", body: { friendId: sel.value || undefined, email: em.value, note: note.value } }); } catch (e) { pre.textContent = e.message; return; }
+    try { last = await api(`/api/jobs/${encodeURIComponent(j.id)}/share-draft`, { method: "POST", body: { friendId: sel.value ? Number(sel.value) : undefined, email: em.value, note: note.value } }); } catch (e) { pre.textContent = e.message; return; }
     pre.textContent = `To: ${last.to || "(you choose in your email app)"}\nSubject: ${last.subject}\n\n${last.body}`;
     gmail.href = last.gmailUrl; mail.href = last.mailtoUrl;
   };

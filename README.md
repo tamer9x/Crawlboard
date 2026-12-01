@@ -40,6 +40,14 @@ docker compose up -d --build
 
 Open `http://localhost:3010`. Docker binds to `127.0.0.1` by default. Keep it local unless you deliberately configure a secure remote deployment and set both `CRAWLBOARD_USER` and `CRAWLBOARD_PASSWORD`.
 
+## Testing
+
+Run the Rust unit tests with `cargo test` and check formatting with
+`cargo fmt --check`. The five documented manual cases cover login, adding jobs,
+sponsorship signals, preparing a friend-sharing draft, and application
+follow-ups. See [the test cases and latest run results](docs/test-cases.md).
+Sharing only prepares a draft; Crawlboard does not send email.
+
 ## Data and privacy
 
 - API keys and profile data are kept in the local SQLite database or provided through environment variables; never commit `.env` or your `data/` directory.

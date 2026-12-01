@@ -1,0 +1,91 @@
+# Crawlboard manual test cases
+
+Use a disposable local test database and sample data. Do not enter real
+personal information or API keys. The sharing case verifies a draft only; do
+not send an email.
+
+## Latest run — 2026-12-01
+
+All five cases passed against a local Docker build using fictional sample data
+and temporary in-memory storage. Login enforcement was checked with a separate
+test-only instance. The friend-sharing case initially exposed a mismatch: the
+browser sent the selected friend ID as a string, while the Rust endpoint
+expects a number. The dashboard now sends a numeric ID, and the sharing case
+passed on a fresh browser origin after rebuilding. No email was sent.
+
+| Case | Result |
+| --- | --- |
+| TC-01 | Passed: dashboard and API return 401 without credentials and 200 with valid test credentials. |
+| TC-02 | Passed: manually added sample job appeared in the list and its details opened. |
+| TC-03 | Passed: listed employer in the matching region reported sponsorship offered; explicit non-sponsorship wording reported not offered. |
+| TC-04 | Passed after the friend-ID fix: recipient, job details, note, and Gmail/email-app draft links were correct; no CV, score, or verdict was included. |
+| TC-05 | Passed: applied status persisted after refresh and both follow-up reminders remained attached. |
+
+This is a focused manual test run, not exhaustive validation of every feature.
+
+## TC-01 — Dashboard loads and login is enforced
+
+**Preconditions:** Crawlboard is running locally with a test username and
+password configured.
+
+**Steps:**
+1. Open the dashboard without signing in.
+2. Sign in with the configured test credentials.
+3. Open the dashboard and refresh the page.
+
+**Expected:** The unauthenticated request is rejected. After signing in, the
+dashboard loads and remains usable after refresh.
+
+## TC-02 — Add a job manually and verify its details
+
+**Preconditions:** Signed in to the local test instance.
+
+**Steps:**
+1. Add a sample job with a title, employer, location, country, posting URL, and
+   description.
+2. Open the newly added job from the jobs list.
+
+**Expected:** The job appears in the list with the submitted details, and its
+   detail view opens without an error.
+
+## TC-03 — Check sponsorship and designated-employer signals
+
+**Preconditions:** Signed in to the local test instance.
+
+**Steps:**
+1. Add a sample job for a test employer on an included designated-employer
+   list, using a matching listed region and description stating that visa
+   sponsorship is available.
+2. Open the job details and inspect its sponsorship and target-list fields.
+3. Add another sample job whose description says sponsorship is not provided.
+
+**Expected:** The first job shows the offered signal and a designated-employer
+   match. The second job does not incorrectly report sponsorship as offered.
+   Treat these as screening hints and verify real job requirements with the
+   employer.
+
+## TC-04 — Prepare a job-sharing email draft
+
+**Preconditions:** Signed in to the local test instance, with a fictional
+friend in the Friends list and a sample job with a public posting URL.
+
+**Steps:**
+1. Open the sample job and choose **Share with a friend**.
+2. Select the fictional friend and enter a short note.
+3. Review the preview and the generated Gmail and email-app links.
+
+**Expected:** The draft has the selected recipient, job title, employer,
+   location, posting link, and note. It does not include a CV, score, verdict,
+   or private profile data. Crawlboard does not send the email; do not press
+   Send.
+
+## TC-05 — Update a job's application status
+
+**Preconditions:** Signed in to the local test instance with a sample job.
+
+**Steps:**
+1. Change the sample job's status to **Applied**.
+2. Reopen or refresh the job and inspect its status and follow-up reminders.
+
+**Expected:** The job remains marked as applied after refresh, and the
+   follow-up reminders are shown for that job.
