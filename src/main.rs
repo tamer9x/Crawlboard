@@ -23,7 +23,7 @@ use std::{
     sync::{Arc, Mutex, OnceLock},
     time::Duration as StdDuration,
 };
-use tokio::time::timeout;
+use tokio::time::{sleep, timeout};
 use url::Url;
 use uuid::Uuid;
 
@@ -1100,7 +1100,7 @@ async fn gemini_models(State(app): State<App>) -> ApiResult<Json<Value>> {
 async fn gemini_test(State(app): State<App>) -> ApiResult<Json<Value>> {
     match generate(&app, "Reply with the single word OK.", false).await {
         Ok(_) => Ok(Json(
-            json!({"ok":true,"message":format!("Gemini works (model: {}).",current_model(&app))}),
+            json!({"ok":true,"message":"Gemini works. Automatic retry and model fallback are enabled."}),
         )),
         Err(e) => Ok(Json(json!({"ok":false,"message":e}))),
     }
@@ -1139,14 +1139,7 @@ async fn check_gemini(app: &App, key: &str) -> (bool, Vec<String>, String) {
             .as_str()
             .unwrap_or("")
             .replace(key, "***");
-        return (
-            false,
-            vec![],
-            format!(
-                "Google answered {status}. {}",
-                why.chars().take(220).collect::<String>()
-            ),
-        );
+        return (false, vec![], format!("Google answered {status}. {why}"));
     }
     let data = response.json::<Value>().await.unwrap_or_default();
     let mut models = data["models"]
@@ -1185,6 +1178,93 @@ async fn check_gemini(app: &App, key: &str) -> (bool, Vec<String>, String) {
         (true, models, "Key accepted by Google.".into())
     }
 }
+const GEMINI_RETRY_DELAYS_MS: [u64; 2] = [500, 1000];
+
+fn retryable_gemini_status(status: StatusCode) -> bool {
+    status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error()
+}
+
+fn fallback_gemini_status(status: StatusCode) -> bool {
+    retryable_gemini_status(status) || status == StatusCode::NOT_FOUND
+}
+
+fn fallback_gemini_model<'a>(models: &'a [String], current: &str) -> Option<&'a str> {
+    models
+        .iter()
+        .find(|candidate| candidate.as_str() != current)
+        .map(String::as_str)
+}
+
+fn gemini_error(status: StatusCode, data: &Value, key: &str) -> String {
+    let why = data["error"]["message"]
+        .as_str()
+        .filter(|message| !message.is_empty())
+        .unwrap_or("Check the API key and model in Settings.")
+        .replace(key, "***");
+    format!("Gemini refused the request ({status}). {why}")
+}
+
+async fn request_gemini(
+    app: &App,
+    key: &str,
+    model: &str,
+    body: &Value,
+) -> Result<(StatusCode, Value), String> {
+    let url = format!(
+        "https://generativelanguage.googleapis.com/v1beta/models/{}:generateContent",
+        urlencoding::encode(model)
+    );
+    for attempt in 0..=GEMINI_RETRY_DELAYS_MS.len() {
+        let response = timeout(
+            StdDuration::from_secs(40),
+            app.http
+                .post(&url)
+                .header("x-goog-api-key", key)
+                .json(body)
+                .send(),
+        )
+        .await;
+        let response = match response {
+            Ok(Ok(response)) => response,
+            Ok(Err(_)) if attempt < GEMINI_RETRY_DELAYS_MS.len() => {
+                sleep(StdDuration::from_millis(GEMINI_RETRY_DELAYS_MS[attempt])).await;
+                continue;
+            }
+            Ok(Err(error)) => {
+                return Err(format!(
+                    "Could not connect to Google ({error}). Check the internet connection, VPN or company firewall."
+                ));
+            }
+            Err(_) if attempt < GEMINI_RETRY_DELAYS_MS.len() => {
+                sleep(StdDuration::from_millis(GEMINI_RETRY_DELAYS_MS[attempt])).await;
+                continue;
+            }
+            Err(_) => return Err("Gemini timed out after 40 seconds. Try again.".into()),
+        };
+        let status = response.status();
+        let data = response.json::<Value>().await.unwrap_or_default();
+        if retryable_gemini_status(status) && attempt < GEMINI_RETRY_DELAYS_MS.len() {
+            sleep(StdDuration::from_millis(GEMINI_RETRY_DELAYS_MS[attempt])).await;
+            continue;
+        }
+        return Ok((status, data));
+    }
+    unreachable!("Gemini retry loop always returns or continues to its final attempt")
+}
+
+fn gemini_response_text(data: &Value) -> Result<String, String> {
+    data["candidates"][0]["content"]["parts"]
+        .as_array()
+        .map(|parts| {
+            parts
+                .iter()
+                .filter_map(|part| part["text"].as_str())
+                .collect::<String>()
+        })
+        .filter(|text| !text.is_empty())
+        .ok_or_else(|| "Gemini returned an empty answer.".into())
+}
+
 async fn generate(app: &App, prompt: &str, json_mode: bool) -> Result<String, String> {
     let key = app
         .db
@@ -1199,32 +1279,35 @@ async fn generate(app: &App, prompt: &str, json_mode: bool) -> Result<String, St
     if json_mode {
         body["generationConfig"]["responseMimeType"] = json!("application/json");
     }
-    let url = format!(
-        "https://generativelanguage.googleapis.com/v1beta/models/{}:generateContent",
-        urlencoding::encode(&model)
-    );
-    let response=timeout(StdDuration::from_secs(40),app.http.post(url).header("x-goog-api-key",&key).json(&body).send()).await.map_err(|_|"Gemini timed out after 40 seconds. Try again.".to_string())?.map_err(|e|format!("Could not connect to Google ({e}). Check the internet connection, VPN or company firewall."))?;
-    let status = response.status();
-    let data = response.json::<Value>().await.unwrap_or_default();
-    if !status.is_success() {
-        let why = data["error"]["message"]
-            .as_str()
-            .unwrap_or("Check the API key and model in Settings.")
-            .replace(&key, "***");
+    let (status, data) = request_gemini(app, &key, &model, &body).await?;
+    if status.is_success() {
+        return gemini_response_text(&data);
+    }
+    let primary_error = gemini_error(status, &data, &key);
+    if !fallback_gemini_status(status) {
+        return Err(primary_error);
+    }
+    let (models_ok, models, model_message) = check_gemini(app, &key).await;
+    if !models_ok {
         return Err(format!(
-            "Gemini refused the request ({status}). {}",
-            why.chars().take(220).collect::<String>()
+            "{primary_error} Could not load fallback models: {model_message}"
         ));
     }
-    data["candidates"][0]["content"]["parts"]
-        .as_array()
-        .map(|a| {
-            a.iter()
-                .filter_map(|p| p["text"].as_str())
-                .collect::<String>()
-        })
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| "Gemini returned an empty answer.".into())
+    let Some(fallback_model) = fallback_gemini_model(&models, &model) else {
+        return Err(format!(
+            "{primary_error} Google did not provide an alternate supported Flash model."
+        ));
+    };
+    match request_gemini(app, &key, fallback_model, &body).await {
+        Ok((status, data)) if status.is_success() => gemini_response_text(&data),
+        Ok((status, data)) => Err(format!(
+            "{primary_error} Fallback model {fallback_model} also failed. {}",
+            gemini_error(status, &data, &key)
+        )),
+        Err(error) => Err(format!(
+            "{primary_error} Fallback model {fallback_model} failed: {error}"
+        )),
+    }
 }
 
 const PLACE_COUNTRIES: &[&str] = &[
@@ -2194,7 +2277,7 @@ async fn safe_page(raw: &str) -> Result<(u16, String, String), String> {
     Err("Too many redirects.".into())
 }
 fn strip_html(s: &str) -> String {
-    let no_script = Regex::new(r"(?is)<(script|style)[^>]*>.*?</\1>")
+    let no_script = Regex::new(r"(?is)<script\b[^>]*>.*?</script\s*>|<style\b[^>]*>.*?</style\s*>")
         .unwrap()
         .replace_all(s, " ");
     let breaks = Regex::new(r"(?i)<br\s*/?>|</(p|li|h\d|div)>")
@@ -2757,6 +2840,14 @@ async fn followup(
         json!({"subject":subject,"body":body,"gmailUrl":format!("https://mail.google.com/mail/?view=cm&fs=1{}&su={}&body={}",if to.is_empty(){String::new()}else{format!("&to={}",encoded(&to))},encoded(&subject),encoded(&body)),"note":"Draft only. Crawlboard never sends email. Open it in Gmail, review, and press Send yourself."}),
     ))
 }
+fn escape_html(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&#39;")
+}
+
 async fn print_cv(State(app): State<App>, Path(id): Path<String>) -> ApiResult<Response> {
     let result = db(&app, |c| {
         let job = query_row_json(c, "SELECT * FROM jobs WHERE id=?1", &id)?;
@@ -2774,14 +2865,7 @@ async fn print_cv(State(app): State<App>, Path(id): Path<String>) -> ApiResult<R
     };
     let p = current_profile(&app)?;
     let t = parse_json_loose(&raw).unwrap_or_default();
-    let esc = |v: &Value| {
-        v.as_str()
-            .unwrap_or("")
-            .replace('&', "&amp;")
-            .replace('<', "&lt;")
-            .replace('>', "&gt;")
-            .replace('"', "&quot;")
-    };
+    let esc = |v: &Value| escape_html(v.as_str().unwrap_or(""));
     let highlights = t["highlights"]
         .as_array()
         .into_iter()
@@ -2793,11 +2877,11 @@ async fn print_cv(State(app): State<App>, Path(id): Path<String>) -> ApiResult<R
         .into_iter()
         .flatten()
         .filter_map(Value::as_str)
-        .map(str::to_string)
+        .map(escape_html)
         .collect::<Vec<_>>()
         .join(" | ");
     let html = format!(
-        r#"<!doctype html><meta charset="utf-8"><title>{} - CV for {}</title><style>body{{font:14px/1.5 Calibri,Arial,sans-serif;max-width:780px;margin:30px auto;color:#111}}h1{{margin:0}}h2{{border-bottom:1px solid #999;margin-top:22px;font-size:15px;text-transform:uppercase}}pre{{white-space:pre-wrap;font:inherit}}@media print{{button{{display:none}}}}</style><button onclick="print()">Print / Save as PDF</button><h1>{}</h1><div>{} | {} | {} | {}</div><h2>{}</h2><p>{}</p><h2>Key highlights for this role</h2><ul>{}</ul><h2>Keywords</h2><p>{}</p><h2>Full CV</h2><pre>{}</pre>"#,
+        r#"<!doctype html><meta charset="utf-8"><title>{} - CV for {}</title><style>body{{font:14px/1.5 Calibri,Arial,sans-serif;max-width:780px;margin:30px auto;color:#111}}h1{{margin:0}}h2{{border-bottom:1px solid #999;margin-top:22px;font-size:15px;text-transform:uppercase}}pre{{white-space:pre-wrap;font:inherit}}@media print{{button{{display:none}}}}</style><script src="/print.js" defer></script><button id="print-cv" type="button">Print / Save as PDF</button><h1>{}</h1><div>{} | {} | {} | {}</div><h2>{}</h2><p>{}</p><h2>Key highlights for this role</h2><ul>{}</ul><h2>Keywords</h2><p>{}</p><h2>Full CV</h2><pre>{}</pre>"#,
         esc(&json!(p["name"])),
         esc(&job["employer"]),
         esc(&p["name"]),
@@ -4041,6 +4125,48 @@ mod tests {
     }
 
     #[test]
+    fn strips_script_and_style_blocks_without_unsupported_regex_features() {
+        assert_eq!(
+            strip_html("Before<SCRIPT>bad()</SCRIPT><style>body{display:none}</style><p>After</p>"),
+            "Before After"
+        );
+    }
+
+    #[test]
+    fn escapes_html_text() {
+        assert_eq!(
+            escape_html("<script>alert('x')</script>"),
+            "&lt;script&gt;alert(&#39;x&#39;)&lt;/script&gt;"
+        );
+    }
+
+    #[test]
+    fn gemini_retries_transient_statuses_and_falls_back_for_missing_models() {
+        assert!(retryable_gemini_status(StatusCode::TOO_MANY_REQUESTS));
+        assert!(retryable_gemini_status(StatusCode::SERVICE_UNAVAILABLE));
+        assert!(!retryable_gemini_status(StatusCode::BAD_REQUEST));
+        assert!(fallback_gemini_status(StatusCode::NOT_FOUND));
+        assert!(!fallback_gemini_status(StatusCode::FORBIDDEN));
+
+        let models = vec!["gemini-3-flash".into(), "gemini-2.5-flash".into()];
+        assert_eq!(
+            fallback_gemini_model(&models, "gemini-3-flash"),
+            Some("gemini-2.5-flash")
+        );
+    }
+
+    #[test]
+    fn gemini_error_keeps_full_message_and_redacts_key() {
+        let key = "test-api-key";
+        let details = "quota detail ".repeat(30);
+        let data = json!({"error":{"message":format!("{key}: {details}")}});
+        let error = gemini_error(StatusCode::TOO_MANY_REQUESTS, &data, key);
+
+        assert!(error.contains(&details));
+        assert!(!error.contains(key));
+    }
+
+    #[test]
     fn title_scoring_respects_excluded_titles() {
         let profile = empty_profile();
         assert_eq!(title_score("Senior Project Manager", &profile), 100);
@@ -4081,5 +4207,6 @@ mod tests {
     fn embeds_dashboard_entrypoint() {
         assert!(Assets::get("index.html").is_some());
         assert!(Assets::get("app.js").is_some());
+        assert!(Assets::get("print.js").is_some());
     }
 }
