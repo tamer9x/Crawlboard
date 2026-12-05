@@ -331,7 +331,10 @@ fn init_db(path: &FsPath) -> rusqlite::Result<Connection> {
         sponsorship TEXT, target_list TEXT, prescore REAL, breakdown TEXT, ai_reason TEXT,
         final_score REAL, applied_at TEXT, followups_done INTEGER NOT NULL DEFAULT 0,
         region TEXT, verdict TEXT, verdict_reasons TEXT, shared_by TEXT, shared_note TEXT,
-        last_run_id INTEGER, history_override INTEGER NOT NULL DEFAULT 0
+        last_run_id INTEGER, history_override INTEGER NOT NULL DEFAULT 0,
+        report_type TEXT, report_note TEXT, reported_at TEXT,
+        last_link_checked_at TEXT, link_check_type TEXT, link_check_status TEXT,
+        link_check_message TEXT
       );
       CREATE INDEX IF NOT EXISTS idx_jobs_status ON jobs(status);
       CREATE INDEX IF NOT EXISTS idx_jobs_score ON jobs(final_score);
@@ -363,6 +366,13 @@ fn init_db(path: &FsPath) -> rusqlite::Result<Connection> {
         ("shared_note", "TEXT"),
         ("last_run_id", "INTEGER"),
         ("history_override", "INTEGER NOT NULL DEFAULT 0"),
+        ("report_type", "TEXT"),
+        ("report_note", "TEXT"),
+        ("reported_at", "TEXT"),
+        ("last_link_checked_at", "TEXT"),
+        ("link_check_type", "TEXT"),
+        ("link_check_status", "TEXT"),
+        ("link_check_message", "TEXT"),
     ] {
         ensure_column(&conn, "jobs", column, declaration)?;
     }
@@ -657,6 +667,7 @@ fn routes() -> Router<App> {
             "/api/jobs/{id}/check-application",
             post(check_application_target),
         )
+        .route("/api/jobs/{id}/report", post(report_job_issue))
         .route("/api/jobs/{id}/status", post(job_status))
         .route("/api/jobs/{id}/bring-back", post(bring_back_job))
         .route("/api/jobs/{id}/share-draft", post(share_draft))
@@ -1681,7 +1692,7 @@ fn job_list(
     age_cutoff: &str,
 ) -> rusqlite::Result<Value> {
     let mut sql = String::from(
-        "SELECT id,status,title,employer,location,country,source,posted_at,found_at,final_score,prescore,validation_status,ghost_risk,scam_flag,target_list,sponsorship,breakdown,url,region,verdict,remote,CASE WHEN last_run_id=? THEN 1 ELSE 0 END AS new_this_search FROM jobs WHERE 1=1",
+        "SELECT id,status,title,employer,location,country,source,posted_at,found_at,final_score,prescore,validation_status,ghost_risk,scam_flag,target_list,sponsorship,breakdown,url,region,verdict,remote,report_type,CASE WHEN last_run_id=? THEN 1 ELSE 0 END AS new_this_search FROM jobs WHERE 1=1",
     );
     let mut args = vec![SqlValue::Integer(latest_run)];
     if history {
@@ -1774,6 +1785,7 @@ fn job_list(
                 "region",
                 "verdict",
                 "remote",
+                "report_type",
                 "new_this_search",
             ];
             for (i, k) in cols.iter().enumerate() {
@@ -2831,15 +2843,26 @@ async fn check_source_listing(
     })?
     .ok_or(ApiError(StatusCode::NOT_FOUND, "Not found".into()))?;
     let (source, url, title) = listing;
-    if !is_aggregator_source(&source) {
-        return Ok(Json(json!({"available":true,"url":url})));
+    if url.trim().is_empty() {
+        let message = "No job-posting URL is recorded for this job.";
+        record_link_check(&app, &id, "source", "unavailable", message)?;
+        return Ok(Json(json!({"available":false,"message":message})));
+    }
+    if let Some(site) = paste_only_site(&url) {
+        let message = format!(
+            "Crawlboard does not fetch {site}. Open the posting yourself and verify it manually."
+        );
+        record_link_check(&app, &id, "source", "unavailable", &message)?;
+        return Ok(Json(json!({"available":false,"message":message})));
     }
     let (status, final_url, page) = match safe_page(&url).await {
         Ok(page) => page,
         Err(error) => {
+            let message = format!("Could not safely verify the source listing: {error}");
+            record_link_check(&app, &id, "source", "failed", &message)?;
             return Ok(Json(json!({
                 "available": false,
-                "message": format!("Could not safely verify the source listing: {error}")
+                "message": message
             })));
         }
     };
@@ -2855,11 +2878,23 @@ async fn check_source_listing(
                 )
             })?;
         }
+        record_link_check(&app, &id, "source", "failed", &message)?;
         return Ok(Json(
             json!({"available":false,"message":message,"expired":expired}),
         ));
     }
-    Ok(Json(json!({"available":true,"url":final_url})))
+    record_link_check(
+        &app,
+        &id,
+        "source",
+        "verified",
+        "The page responded and its text matched the job title. This does not confirm the employer's identity or that the role is still accepting applications.",
+    )?;
+    Ok(Json(json!({
+        "available":true,
+        "url":final_url,
+        "message":"The page responded and its text matched the job title. This does not confirm the employer's identity or that the role is still accepting applications."
+    })))
 }
 async fn check_application_target(
     State(app): State<App>,
@@ -2882,25 +2917,116 @@ async fn check_application_target(
     .ok_or(ApiError(StatusCode::NOT_FOUND, "Not found".into()))?;
     let (source, url, title) = target;
     if url.is_empty() || is_aggregator_source(&source) {
+        let message = "Crawlboard has no employer application link for this listing.";
+        record_link_check(&app, &id, "application", "unavailable", message)?;
         return Ok(Json(json!({
             "available": false,
-            "message": "Crawlboard has no employer application link for this listing."
+            "message": message
         })));
+    }
+    if let Some(site) = paste_only_site(&url) {
+        let message = format!(
+            "Crawlboard does not fetch {site}. Open the application page yourself and verify it manually."
+        );
+        record_link_check(&app, &id, "application", "unavailable", &message)?;
+        return Ok(Json(json!({"available":false,"message":message})));
     }
     let (status, final_url, page) = match safe_page(&url).await {
         Ok(page) => page,
         Err(error) => {
+            let message = format!("Could not safely verify the application page: {error}");
+            record_link_check(&app, &id, "application", "failed", &message)?;
             return Ok(Json(json!({
                 "available": false,
-                "message": format!("Could not safely verify the application page: {error}")
+                "message": message
             })));
         }
     };
     if let Some((_, message)) = source_listing_problem(&source, status, &final_url, &page, &title) {
+        record_link_check(&app, &id, "application", "failed", &message)?;
         return Ok(Json(json!({"available":false,"message":message})));
     }
+    record_link_check(
+        &app,
+        &id,
+        "application",
+        "verified",
+        "The page responded and its text matched the job title. Confirm the employer and details before applying.",
+    )?;
     Ok(Json(json!({"available":true,"url":final_url})))
 }
+
+fn record_link_check(
+    app: &App,
+    id: &str,
+    check_type: &str,
+    check_status: &str,
+    message: &str,
+) -> ApiResult<()> {
+    let checked_at = now_iso();
+    db(app, |c| {
+        c.execute(
+            "UPDATE jobs SET last_link_checked_at=?1,link_check_type=?2,link_check_status=?3,link_check_message=?4 WHERE id=?5",
+            params![checked_at, check_type, check_status, message, id],
+        )
+    })?;
+    Ok(())
+}
+
+#[derive(Deserialize)]
+struct JobIssueReport {
+    kind: String,
+    note: Option<String>,
+}
+
+async fn report_job_issue(
+    State(app): State<App>,
+    Path(id): Path<String>,
+    Json(report): Json<JobIssueReport>,
+) -> ApiResult<Json<Value>> {
+    if ![
+        "expired",
+        "wrong_link",
+        "wrong_location",
+        "suspicious",
+        "other",
+    ]
+    .contains(&report.kind.as_str())
+    {
+        return Err(ApiError(
+            StatusCode::BAD_REQUEST,
+            "Choose a valid listing issue.".into(),
+        ));
+    }
+    let note = report.note.unwrap_or_default().trim().to_owned();
+    if note.chars().count() > 500 {
+        return Err(ApiError(
+            StatusCode::BAD_REQUEST,
+            "The note must be 500 characters or fewer.".into(),
+        ));
+    }
+    let reported_at = now_iso();
+    let changed = db(&app, |c| {
+        let changed = c.execute(
+            "UPDATE jobs SET report_type=?1,report_note=?2,reported_at=?3 WHERE id=?4",
+            params![report.kind, note, reported_at, id],
+        )?;
+        if changed > 0 {
+            event(
+                c,
+                "job_issue_reported",
+                Some(&id),
+                json!({"kind":report.kind,"note":note}),
+            );
+        }
+        Ok(changed)
+    })?;
+    if changed == 0 {
+        return Err(ApiError(StatusCode::NOT_FOUND, "Not found".into()));
+    }
+    Ok(Json(json!({"ok":true,"reportedAt":reported_at})))
+}
+
 #[derive(Deserialize)]
 struct StatusIn {
     status: String,
@@ -4614,10 +4740,124 @@ mod tests {
             "shared_note",
             "last_run_id",
             "history_override",
+            "report_type",
+            "report_note",
+            "reported_at",
+            "last_link_checked_at",
+            "link_check_type",
+            "link_check_status",
+            "link_check_message",
         ] {
             assert!(columns.iter().any(|name| name == column));
         }
         drop(conn);
+        let _ = fs::remove_file(path);
+    }
+
+    #[tokio::test]
+    async fn job_passport_records_link_checks_and_local_issue_reports() {
+        let path = temp_db_path();
+        let conn = init_db(&path).unwrap();
+        conn.execute(
+            "INSERT INTO jobs(id,source,title,employer,url,found_at) VALUES('manual:1','manual','Test role','Test employer','https://example.test/jobs/1','2026-12-05')",
+            [],
+        )
+        .unwrap();
+        let app = test_app(conn);
+
+        assert!(
+            record_link_check(
+                &app,
+                "manual:1",
+                "application",
+                "verified",
+                "The page responded and the job title matched.",
+            )
+            .is_ok()
+        );
+        assert!(
+            report_job_issue(
+                State(app.clone()),
+                Path("manual:1".into()),
+                Json(JobIssueReport {
+                    kind: "wrong_link".into(),
+                    note: Some("The destination is a general careers page.".into()),
+                }),
+            )
+            .await
+            .is_ok()
+        );
+
+        let stored: (String, String, String, String, String, String) = app
+            .db
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT link_check_type,link_check_status,link_check_message,report_type,report_note,reported_at FROM jobs WHERE id='manual:1'",
+                [],
+                |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?)),
+            )
+            .unwrap();
+        assert_eq!(stored.0, "application");
+        assert_eq!(stored.1, "verified");
+        assert!(stored.2.contains("job title matched"));
+        assert_eq!(stored.3, "wrong_link");
+        assert_eq!(stored.4, "The destination is a general careers page.");
+        assert!(!stored.5.is_empty());
+
+        let query = JobQuery {
+            status: Some("all".into()),
+            q: None,
+            region: Some("all".into()),
+            verdict: None,
+        };
+        let listed = {
+            let conn = app.db.lock().unwrap();
+            job_list(&conn, &query, &[], 0, false, "2026-11-20T00:00:00Z").unwrap()
+        };
+        assert_eq!(listed[0]["report_type"], "wrong_link");
+        let event_detail: String = app
+            .db
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT detail FROM events WHERE type='job_issue_reported' ORDER BY id DESC LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let event_detail: Value = serde_json::from_str(&event_detail).unwrap();
+        assert_eq!(event_detail["kind"], "wrong_link");
+        assert_eq!(
+            event_detail["note"],
+            "The destination is a general careers page."
+        );
+
+        assert!(
+            report_job_issue(
+                State(app.clone()),
+                Path("manual:1".into()),
+                Json(JobIssueReport {
+                    kind: "invalid".into(),
+                    note: None,
+                }),
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            report_job_issue(
+                State(app.clone()),
+                Path("manual:1".into()),
+                Json(JobIssueReport {
+                    kind: "other".into(),
+                    note: Some("x".repeat(501)),
+                }),
+            )
+            .await
+            .is_err()
+        );
+        drop(app);
         let _ = fs::remove_file(path);
     }
 

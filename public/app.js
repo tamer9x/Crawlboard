@@ -68,7 +68,7 @@ function flowCard(st) {
 
 const STEP_OF = { scan: 0, import: 1, validate: 2, checks: 2, prescore: 3, ai: 3, done: 4 };
 const PCT = { scan: 8, import: 25, validate: 40, checks: 55, prescore: 70, ai: 85, done: 100 };
-const STEP_NAMES = ["Read company pages", "Keep your regions", "Safety checks", "Score your fit", "Shortlist ready"];
+const STEP_NAMES = ["Read company pages", "Save matches", "Safety checks", "Score your fit", "Shortlist ready"];
 let progressEl = null;
 
 // The progress card is built once and then updated in place, so the page no longer flickers while a search runs.
@@ -81,7 +81,8 @@ function progressCard() {
   el.update = (run) => {
     const c = run.counts || {}, finished = !run.running && !!run.finishedAt, ai = run.aiState;
     const cur = run.running ? (STEP_OF[run.stage] ?? 0) : finished ? 5 : -1;
-    const subs = ["Done", `${c.new_jobs ?? 0} kept`, `${c.scam_flagged ?? 0} scam flags`, `${c.ai_scored ?? 0} scored`, "Waiting for you"];
+    const saved = c.new_jobs ?? 0, hidden = c.hidden_jobs ?? 0;
+    const subs = ["Done", `${saved} newly saved (${hidden} hidden by region/title)`, `${c.scam_flagged ?? 0} scam flags`, `${c.ai_scored ?? 0} scored`, "Waiting for you"];
     const failedAt = run.error && !run.running ? (STEP_OF[run.stage] ?? 0) : -1;
     let worst = "ok";
     stepEls.forEach((e, i) => {
@@ -153,7 +154,8 @@ async function renderToday() {
   progressEl = progressCard(); view.append(progressEl);
   const vc = st.verdicts || {}, cn = st.counts || {};
   const tile = (lab, num, sub, dot) => h("div", { class: "tile" }, h("div", { class: "lab" }, h("i", { style: `background:${dot}` }), lab), run.running && lab !== "New" ? h("span", { class: `skel live`, style: "width:64px;height:38px;margin-top:6px" }) : h("div", { class: "num" }, String(num ?? 0)), h("div", { class: "sub" }, sub));
-  view.append(h("div", { class: "tiles" }, tile("New", cn.new, "waiting for your look", "var(--accent-deep)"), tile("Can apply", vc.green, "no deal-breakers", "var(--ok-dot)"), tile("Check first", vc.amber, "one thing to verify", "var(--warn-dot)"), tile("Not for you", vc.red, "deal-breaker found", "var(--bad-dot)")));
+  view.append(h("div", { class: "tiles" }, tile("New saved", cn.new, "all searches and regions", "var(--accent-deep)"), tile("Can apply", vc.green, "no deal-breakers", "var(--ok-dot)"), tile("Check first", vc.amber, "one thing to verify", "var(--warn-dot)"), tile("Not for you", vc.red, "deal-breaker found", "var(--bad-dot)")),
+    h("div", { class: "small mute", style: "margin:-12px 0 16px" }, "Today tiles cover saved jobs across searches and regions (fit counts cover New/Shortlisted). Jobs shows rows matching its selected filters."));
   const jobs = (await api("/api/jobs?status=shortlisted")).slice(0, 8);
   const best = h("div", { class: "card" }, h("div", { class: "row", style: "margin-bottom:6px" }, h("h2", { class: "grow", style: "margin:0" }, "Best matches"), h("button", { class: "btn ghost sm", onclick: () => { tab = "jobs"; refresh(); } }, "Open all jobs")));
   if (jobs.length) best.append(jobsTable(jobs));
@@ -187,15 +189,23 @@ async function renderToday() {
 }
 
 function badge(text, cls) { return h("span", { class: `badge ${cls}` }, text); }
+const REPORT_LABELS = {
+  expired: "Posting appears expired",
+  wrong_link: "Wrong or misleading link",
+  wrong_location: "Location or remote details are wrong",
+  suspicious: "Suspicious or misleading listing",
+  other: "Other issue",
+};
 function badgesFor(j) {
   const out = [];
-  if (j.newThisSearch) out.push(badge("New this search", "b-info"));
+  if (j.newThisSearch) out.push(badge("Seen this search", "b-info"));
   if (j.validation_status === "verified") out.push(badge("Employer feed", "b-ok")); else if (j.validation_status === "unverified") out.push(badge("Unverified", "b-warn")); else if (j.validation_status === "failed") out.push(badge("Failed check", "b-bad"));
+  if (j.report_type) out.push(badge(`Issue reported: ${REPORT_LABELS[j.report_type] || j.report_type}`, "b-warn"));
   if (j.shared_by) out.push(badge(`Shared by ${j.shared_by}`, "b-info"));
   if (j.scam_flag) out.push(badge("Scam warning", "b-bad"));
   if (j.ghost_risk === "high") out.push(badge("Ghost risk: high", "b-bad")); else if (j.ghost_risk === "medium") out.push(badge("Ghost risk: medium", "b-warn"));
   if (j.target_list) out.push(badge("Designated employer", "b-info"));
-  try { const sp = JSON.parse(j.sponsorship || "null"); if (sp?.signal === "offered") out.push(badge("Sponsorship signals", "b-ok")); else if (sp?.signal === "not_offered") out.push(badge("No sponsorship", "b-bad")); } catch {}
+  try { const sp = j.sponsorship && typeof j.sponsorship === "object" ? j.sponsorship : JSON.parse(j.sponsorship || "null"); if (sp?.signal === "offered") out.push(badge("Sponsorship signals", "b-ok")); else if (sp?.signal === "not_offered") out.push(badge("No sponsorship", "b-bad")); } catch {}
   return out;
 }
 const VERDICT = { green: ["Can apply", "b-ok"], amber: ["Check first", "b-warn"], red: ["Not worth it", "b-bad"] };
@@ -231,11 +241,15 @@ async function renderJobs() {
   const load = async () => {
     const qs = new URLSearchParams({ status: sel.value, verdict: ver.value, region: rg.value, q: q.value });
     const rows = await api(`/api/jobs?${qs}`);
-    holder.replaceChildren(h("div", { class: "small mute", style: "margin-bottom:6px" }, `${rows.length} jobs${rows.length === 500 ? " (showing the first 500)" : ""}`), jobsTable(rows));
+    const statusLabel = sel.options[sel.selectedIndex].text;
+    const regionLabel = rg.options[rg.selectedIndex].text;
+    holder.replaceChildren(h("div", { class: "small mute", style: "margin-bottom:6px" }, `${rows.length} jobs match “${statusLabel}” · ${regionLabel}${rows.length === 500 ? " (showing the first 500)" : ""}`), jobsTable(rows));
   };
   let t; q.addEventListener("input", () => { clearTimeout(t); t = setTimeout(load, 300); });
   for (const el of [sel, ver, rg]) el.addEventListener("change", load);
-  view.append(h("div", { class: "card" }, h("div", { class: "row" }, h("h2", { class: "grow" }, "Jobs"), q, sel, ver, rg), holder));
+  view.append(h("div", { class: "card" }, h("div", { class: "row" }, h("h2", { class: "grow" }, "Jobs"), q, sel, ver, rg),
+    h("div", { class: "small mute", style: "margin:0 0 8px" }, "This is a filtered view. Use Everything + Any region to broaden it; expired and eligible jobs older than 14 days are in History."),
+    holder));
   await load();
 }
 
@@ -265,12 +279,44 @@ async function renderHistory() {
 }
 
 async function copyText(text, btn) { try { await navigator.clipboard.writeText(text); const o = btn.textContent; btn.textContent = "Copied"; setTimeout(() => (btn.textContent = o), 1200); } catch { prompt("Copy this:", text); } }
+function downloadText(text, filename) {
+  const url = URL.createObjectURL(new Blob([text], { type: "text/plain;charset=utf-8" }));
+  const link = h("a", { href: url, download: filename });
+  document.body.append(link);
+  link.click();
+  link.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+function printText(text, title) {
+  const win = window.open("about:blank", "_blank");
+  if (!win) { alert("Allow pop-ups to print or save this document as PDF."); return; }
+  win.opener = null;
+  win.document.title = title;
+  const style = win.document.createElement("style");
+  style.textContent = "body{font:12pt/1.5 Georgia,serif;max-width:760px;margin:48px auto;padding:0 24px;color:#111}h1{font:600 18pt Arial,sans-serif;margin-bottom:28px}pre{white-space:pre-wrap;font:inherit}";
+  const heading = win.document.createElement("h1");
+  heading.textContent = title;
+  const content = win.document.createElement("pre");
+  content.textContent = text;
+  win.document.body.replaceChildren(style, heading, content);
+  win.focus();
+  setTimeout(() => win.print(), 250);
+}
 
 async function openJob(id) {
   const d = await api(`/api/jobs/${encodeURIComponent(id)}`), j = d.job, docs = d.docs;
   const dr = $("#drawer"); dr.hidden = false; dr.replaceChildren();
   const isAggregator = j.source === "wwr" || j.source === "remotive" || j.source?.startsWith("adzuna:");
   const applicationUrl = isAggregator ? "" : (j.apply_url || "");
+  const parsed = (value, fallback = null) => {
+    if (value && typeof value === "object") return value;
+    try { return JSON.parse(value || "null"); } catch { return fallback; }
+  };
+  const reasons = (value) => {
+    const result = parsed(value, []);
+    return Array.isArray(result) ? result : [];
+  };
+  const sp = parsed(j.sponsorship);
   const verifyAndOpen = async (endpoint, fallbackUrl, refreshExpired = false) => {
     const tab = window.open("about:blank", "_blank");
     if (!tab) { alert("Allow pop-ups to check this link."); return; }
@@ -279,29 +325,117 @@ async function openJob(id) {
       const checked = await api(`/api/jobs/${encodeURIComponent(id)}/${endpoint}`, { method: "POST", body: {} });
       if (!checked.available) {
         tab.close();
+        await openJob(id);
         alert(checked.message || "This link could not be verified.");
         if (refreshExpired && checked.expired) { await refresh(); }
         return;
       }
+      await openJob(id);
       tab.location.href = checked.url || fallbackUrl;
     } catch (error) {
       tab.close();
       alert(error.message);
     }
   };
+  const failedCheck = j.validation_status === "failed" ||
+    (j.link_check_type === "source" && j.link_check_status === "failed");
+  const checkJobPost = h("button", {
+    class: `btn sm ${failedCheck ? "" : "ghost"}`,
+    onclick: async (e) => {
+      const button = e.currentTarget;
+      button.disabled = true;
+      button.textContent = "Checking…";
+      try {
+        const result = await api(`/api/jobs/${encodeURIComponent(id)}/check-source`, { method: "POST", body: {} });
+        await openJob(id);
+        await refresh();
+        alert(result.message || (result.available ? "The job post was checked." : "The job post could not be verified."));
+      } catch (error) {
+        button.disabled = false;
+        button.textContent = failedCheck ? "Validate/check job post" : "Check job post";
+        alert(error.message);
+      }
+    },
+  }, failedCheck ? "Validate/check job post" : "Check job post");
   const openPosting = isAggregator
     ? h("button", { class: "btn sm", onclick: () => verifyAndOpen("check-source", j.url, true) }, "Check and open source listing")
     : (j.url ? h("a", { class: "btn sm", href: j.url, target: "_blank", rel: "noopener noreferrer" }, "Open the job posting") : null);
-  const bd = (() => { try { return JSON.parse(j.breakdown || "null"); } catch { return null; } })();
-  const reasons = (v) => { try { return JSON.parse(v || "[]"); } catch { return []; } };
-  const sp = (() => { try { return JSON.parse(j.sponsorship || "null"); } catch { return null; } })();
-  dr.append(h("div", { class: "row" }, h("h2", { class: "grow" }, j.title), h("button", { class: "btn ghost sm", onclick: () => (dr.hidden = true) }, "Close")),
+  const bd = parsed(j.breakdown);
+  dr.append(h("div", { class: "row drawer-head" }, h("h2", { class: "grow" }, j.title), h("button", { class: "btn ghost sm", onclick: () => (dr.hidden = true) }, "Close")),
     h("div", { class: "mute" }, `${j.employer} | ${j.location || j.country} | ${j.status}`),
     h("div", { class: "row", style: "margin:8px 0" }, badgesFor(j)),
-    h("div", { class: "row" }, openPosting,
+    h("div", { class: "row drawer-actions" }, checkJobPost, openPosting,
       h("button", { class: "btn ghost sm", onclick: () => openShare(j) }, "Share with a friend"),
-      ...[["shortlisted", "Shortlist"], ["skipped", "Skip"], ["applied", "I applied"], ["interview", "Interview"], ["offer", "Offer"], ["rejected", "Rejected"]].map(([s, l]) => h("button", { class: "btn ghost sm", onclick: async () => { if ((s === "rejected" || s === "skipped") && !confirm(s === "rejected" ? "Mark this job as Rejected? It will leave your main list (find it under the Rejected filter)." : "Skip this job? It will leave your main list (find it under the Skipped filter).")) return; await api(`/api/jobs/${encodeURIComponent(id)}/status`, { method: "POST", body: { status: s } }); openJob(id); refresh(); } }, l))));
-  const vd = (() => { try { return JSON.parse(j.verdict_reasons || "null"); } catch { return null; } })();
+      ...[["shortlisted", "Shortlist"], ["skipped", "Skip"], ["applied", "I applied"], ["interview", "Interview"], ["offer", "Offer"], ["rejected", "Rejected"]].map(([s, l]) => h("button", { class: "btn ghost sm", onclick: async () => {
+        if ((s === "rejected" || s === "skipped") && !confirm(s === "rejected" ? "Mark this job as Rejected? It will leave your main list (find it under the Rejected filter)." : "Skip this job? It will leave your main list (find it under the Skipped filter).")) return;
+        try {
+          await api(`/api/jobs/${encodeURIComponent(id)}/status`, { method: "POST", body: { status: s } });
+          dr.hidden = true;
+          await refresh();
+        } catch (error) { alert(error.message); }
+      } }, l))));
+  const sourceKind = String(j.source || "").split(":")[0];
+  const sourceName = ({
+    greenhouse: "Greenhouse employer feed",
+    lever: "Lever employer feed",
+    ashby: "Ashby employer feed",
+    adzuna: "Adzuna third-party feed",
+    remotive: "Remotive third-party feed",
+    wwr: "We Work Remotely third-party feed",
+    manual: "Manually added listing",
+  })[sourceKind] || `Source: ${j.source || "unknown"}`;
+  const dateLabel = (value) => value ? new Date(value).toLocaleString() : "Not provided";
+  const checkLabel = ({
+    verified: "Page responded and the job title matched",
+    failed: "Check did not pass",
+    unavailable: "No employer application link is available",
+  })[j.link_check_status] || "Not checked in Crawlboard yet";
+  const validationLabel = ({
+    verified: "Returned by the employer feed with a posting date within the age limit",
+    unverified: "Not fully verified from source data",
+    failed: "Posting date exceeded the age limit",
+  })[j.validation_status] || "Not checked";
+  const sponsorshipLabel = ({
+    offered: "Source text signals sponsorship may be offered",
+    not_offered: "Source text says sponsorship is not offered",
+    unknown: "Not stated / unknown",
+  })[sp?.signal] || "Not stated / unknown";
+  const reportKind = h("select", { style: "max-width:320px" },
+    Object.entries(REPORT_LABELS).map(([value, label]) => h("option", { value }, label)));
+  const reportNote = h("textarea", { rows: 2, maxlength: 500, placeholder: "Optional note (up to 500 characters)" });
+  const reportResult = h("div", { class: "small mute", style: "margin-top:6px" });
+  const reportBox = h("details", { class: "drawer-section" },
+    h("summary", {}, j.report_type ? "Report another listing issue" : "Report a listing issue"),
+    h("div", { class: "drawer-section-body" },
+    h("div", { class: "small mute" }, "This report is saved only in this local Crawlboard database; it is not sent to the employer or Crawlboard."),
+    j.report_type ? h("div", { class: "small", style: "margin:8px 0" }, `Previously reported here: ${REPORT_LABELS[j.report_type] || j.report_type} · ${dateLabel(j.reported_at)}${j.report_note ? ` · ${j.report_note}` : ""}`) : null,
+    reportKind, reportNote,
+    h("button", { class: "btn ghost sm", style: "margin-top:8px", onclick: async (e) => {
+      e.target.disabled = true;
+      try {
+        await api(`/api/jobs/${encodeURIComponent(id)}/report`, { method: "POST", body: { kind: reportKind.value, note: reportNote.value } });
+        dr.hidden = true;
+        await refresh();
+      } catch (error) {
+        reportResult.textContent = error.message;
+        e.target.disabled = false;
+      }
+    } }, "Save report locally"),
+    reportResult));
+  dr.append(h("details", { class: "drawer-section", open: failedCheck || !!j.report_type },
+    h("summary", {}, "Trust & eligibility passport"),
+    h("div", { class: "drawer-section-body" },
+    h("div", { class: "small" }, h("b", {}, "Source: "), `${sourceName}${sourceKind !== "manual" ? ` · ${String(j.source || "").split(":").slice(1).join(":")}` : ""}`),
+    h("div", { class: "small" }, h("b", {}, "First found: "), dateLabel(j.found_at), " · ", h("b", {}, "Posted: "), dateLabel(j.posted_at)),
+    h("div", { class: "small" }, h("b", {}, "Location: "), `${j.location || j.country || "Not stated"}${j.remote ? " · remote" : ""}`),
+    h("div", { class: "small" }, h("b", {}, "Feed validation: "), `${validationLabel}${reasons(j.validation_reasons).length ? ` · ${reasons(j.validation_reasons).join("; ")}` : ""}`),
+    h("div", { class: "small" }, h("b", {}, "Application link: "), applicationUrl ? "Employer destination recorded; it is checked again before opening." : "No employer-specific application link is recorded."),
+    h("div", { class: "small" }, h("b", {}, "Last link check: "), `${checkLabel}${j.last_link_checked_at ? ` · ${dateLabel(j.last_link_checked_at)} (${j.link_check_type || "link"})` : ""}`),
+    j.link_check_message ? h("div", { class: "small mute" }, j.link_check_message) : null,
+    h("div", { class: "small" }, h("b", {}, "Sponsorship: "), sponsorshipLabel),
+    ...(sp?.evidence?.length ? [h("ul", { class: "small" }, sp.evidence.map((item) => h("li", {}, item)))] : []))));
+  dr.append(reportBox);
+  const vd = parsed(j.verdict_reasons);
   if (j.verdict && vd) {
     const col = { green: "good", amber: "", red: "bad" }[j.verdict];
     dr.append(h("div", { class: `notice ${col}`, style: "margin:10px 0" }, h("b", {}, `Can I apply? ${vd.headline}`),
@@ -309,35 +443,69 @@ async function openJob(id) {
   }
   if (j.shared_by) dr.append(h("div", { class: "notice", style: "margin:10px 0" }, h("b", {}, `Shared by ${j.shared_by}`), j.shared_note ? h("div", { class: "small" }, j.shared_note) : null, h("div", { class: "small mute" }, "Treat shared jobs like any other: check the posting yourself.")));
   if (bd) {
-    dr.append(h("h3", {}, `Score ${j.final_score ?? "-"} (why)`));
+    const scoreDetails = [];
     const rows = [["Skills fit (AI)", bd.skills, 45], ["Title / seniority", bd.title, 20], ["Location", bd.location, 15], ["Employer", bd.employer, 10], ["Salary", bd.salary, 10]];
-    for (const [l, v, w] of rows) dr.append(h("div", { class: "row small", style: "gap:8px" }, h("div", { style: "width:130px" }, `${l} (${w}%)`), h("div", { class: "grow bar" }, h("i", { style: `width:${v ?? 0}%` })), h("div", { style: "width:46px;text-align:right" }, v === null ? "n/a" : v)));
-    if (bd.skills === null) dr.append(h("div", { class: "small mute" }, "Not AI-scored yet: this is the quick-check score only."));
-    if (j.ai_reason) dr.append(h("div", { class: "small", style: "margin-top:6px" }, j.ai_reason));
+    for (const [l, v, w] of rows) scoreDetails.push(h("div", { class: "row small", style: "gap:8px" }, h("div", { style: "width:130px" }, `${l} (${w}%)`), h("div", { class: "grow bar" }, h("i", { style: `width:${v ?? 0}%` })), h("div", { style: "width:46px;text-align:right" }, v === null ? "n/a" : v)));
+    if (bd.skills === null) scoreDetails.push(h("div", { class: "small mute" }, "Not AI-scored yet: this is the quick-check score only."));
+    if (j.ai_reason) scoreDetails.push(h("div", { class: "small", style: "margin-top:6px" }, j.ai_reason));
+    dr.append(h("details", { class: "drawer-section" }, h("summary", {}, `Score ${j.final_score ?? "-"} (why)`), h("div", { class: "drawer-section-body" }, scoreDetails)));
   }
   const sec = (title, items) => items.length ? [h("h3", {}, title), h("ul", { class: "small" }, items.map((x) => h("li", {}, x)))] : [];
-  dr.append(...sec("Validation", reasons(j.validation_reasons)), ...sec("Ghost / scam", reasons(j.ghost_reasons)), ...sec("Visa sponsorship", sp?.evidence ?? []));
+  const extraChecks = [
+    ...sec("Validation", reasons(j.validation_reasons)),
+    ...sec("Ghost / scam", reasons(j.ghost_reasons)),
+    ...sec("Visa sponsorship", sp?.evidence ?? []),
+  ];
+  if (extraChecks.length) dr.append(h("details", { class: "drawer-section" }, h("summary", {}, "More checks and notes"), h("div", { class: "drawer-section-body" }, extraChecks)));
 
   if (isAggregator) dr.append(h("div", { class: "notice", style: "margin:10px 0" },
     "This listing came from a third-party job board. Crawlboard has no verified employer application link; check that the listing is still live before applying."));
-  dr.append(h("div", { class: "card", style: "margin-top:10px" }, h("h3", { style: "margin-top:0" }, "How to apply (you do this part)"),
+  dr.append(h("details", { class: "drawer-section" }, h("summary", {}, "How to apply (you do this part)"),
+    h("div", { class: "drawer-section-body" },
     h("ol", { class: "small" },
       h("li", {}, "Below, press Cover letter and Copy panel (Tailored CV if you want one)."),
       h("li", {}, applicationUrl ? "Press the orange button to open the employer's application page." : "Open the job posting, confirm it is still active, and follow the employer's application instructions."),
       h("li", {}, "Copy each answer from the Copy panel into the form, paste the cover letter, upload your CV."),
       h("li", {}, "Press Submit yourself on the company site, then come back and press I applied. The follow-up reminders start from that moment.")),
-    applicationUrl ? h("button", { class: "btn", onclick: () => verifyAndOpen("check-application", applicationUrl) }, "Check and open application page") : null));
+    applicationUrl ? h("button", { class: "btn sm", onclick: () => verifyAndOpen("check-application", applicationUrl) }, "Check and open application page") : null)));
   const em = encodeURIComponent(j.employer);
   dr.append(h("div", { class: "small", style: "margin:8px 0" }, h("b", {}, "Check the employer (opens in a new tab): "),
     ...[["LinkedIn", `https://www.linkedin.com/search/results/companies/?keywords=${em}`], ["Glassdoor", `https://www.glassdoor.com/Search/results.htm?keyword=${em}`], ["Recent news", `https://www.google.com/search?q=${em}+layoffs+OR+news&tbm=nws`]].map(([l, u]) => h("a", { class: "btn ghost sm", style: "margin-right:6px", href: u, target: "_blank", rel: "noopener noreferrer" }, l))));
   dr.append(h("h3", {}, "Application kit"));
-  const kitBtn = (kind, label) => h("button", { class: "btn ghost sm", onclick: async (e) => { e.target.disabled = true; e.target.textContent = "Working…"; try { await api(`/api/jobs/${encodeURIComponent(id)}/kit/${kind}`, { method: "POST", body: {} }); openJob(id); } catch (er) { alert(er.message); e.target.disabled = false; e.target.textContent = label; } } }, docs[kind] ? `Redo: ${label}` : label);
+  const kitBtn = (kind, label) => h("button", { class: `btn sm ${docs[kind] && ["cover_letter", "tailored_cv"].includes(kind) ? "success" : "ghost"}`, onclick: async (e) => { e.target.disabled = true; e.target.textContent = "Working…"; try { await api(`/api/jobs/${encodeURIComponent(id)}/kit/${kind}`, { method: "POST", body: {} }); await openJob(id); } catch (er) { alert(er.message); e.target.disabled = false; e.target.textContent = label; } } }, docs[kind] ? `Redo: ${label}` : label);
   dr.append(h("div", { class: "row" }, kitBtn("cover_letter", "Cover letter"), kitBtn("tailored_cv", "Tailored CV"), kitBtn("interview_prep", "Interview prep"), kitBtn("contacts", "Find contacts"), kitBtn("answers", "Copy panel")));
-  if (docs.cover_letter) dr.append(h("h3", {}, "Cover letter"), h("pre", { class: "doc" }, docs.cover_letter), h("button", { class: "btn ghost sm", onclick: (e) => copyText(docs.cover_letter, e.target) }, "Copy"));
-  if (docs.tailored_cv) dr.append(h("h3", {}, "Tailored CV"), h("a", { class: "btn sm", href: `/print/cv/${encodeURIComponent(id)}`, target: "_blank", rel: "noopener" }, "Open printable CV (Print > Save as PDF)"));
-  if (docs.interview_prep) dr.append(h("h3", {}, "Interview preparation"), h("pre", { class: "doc" }, docs.interview_prep));
-  if (docs.contacts) { dr.append(h("h3", {}, "Contact finder (you open the links; nothing is sent)")); for (const c of JSON.parse(docs.contacts)) dr.append(h("div", { class: "card", style: "padding:10px" }, h("b", {}, c.label), h("div", { class: "small" }, c.note), h("div", { class: "row", style: "margin-top:6px" }, h("a", { class: "btn sm", href: c.searchUrl, target: "_blank", rel: "noopener noreferrer" }, "Search on LinkedIn"), c.note ? h("button", { class: "btn ghost sm", onclick: (e) => copyText(c.note, e.target) }, "Copy note") : null))); }
-  if (docs.answers) { dr.append(h("h3", {}, "Copy panel: paste into the application form")); for (const f of JSON.parse(docs.answers)) dr.append(h("div", { class: "row", style: "margin-bottom:6px" }, h("div", { class: "grow" }, h("div", { class: "small mute" }, f.label), h("div", { class: "small" }, f.value.length > 160 ? `${f.value.slice(0, 160)}…` : f.value)), h("button", { class: "btn ghost sm", onclick: (e) => copyText(f.value, e.target) }, "Copy"))); dr.append(h("div", { class: "small mute" }, "Crawlboard never submits anything. You press Submit yourself.")); }
+  if (docs.cover_letter) {
+    const filename = `${j.title.replace(/[^a-z0-9._-]+/gi, "-").replace(/^-+|-+$/g, "").slice(0, 80) || "job"}-cover-letter.txt`;
+    const coverLetterActions = h("div", { class: "row" },
+      h("button", { class: "btn ghost sm", onclick: (e) => copyText(docs.cover_letter, e.target) }, "Copy"),
+      h("button", { class: "btn ghost sm", onclick: () => downloadText(docs.cover_letter, filename) }, "Download .txt"),
+      h("button", { class: "btn ghost sm", onclick: () => printText(docs.cover_letter, `${j.title} - Cover Letter`) }, "Print / save PDF"));
+    dr.append(h("details", { class: "drawer-section" }, h("summary", {}, "Cover letter ready"),
+      h("div", { class: "drawer-section-body" }, h("pre", { class: "doc" }, docs.cover_letter), coverLetterActions)));
+  }
+  if (docs.tailored_cv) dr.append(h("details", { class: "drawer-section" }, h("summary", {}, "Tailored CV ready"),
+    h("div", { class: "drawer-section-body" }, h("a", { class: "btn sm", href: `/print/cv/${encodeURIComponent(id)}`, target: "_blank", rel: "noopener" }, "Open printable CV (Print > Save as PDF)"))));
+  if (docs.interview_prep) dr.append(h("details", { class: "drawer-section" }, h("summary", {}, "Interview preparation ready"),
+    h("div", { class: "drawer-section-body" }, h("pre", { class: "doc" }, docs.interview_prep))));
+  if (docs.contacts) {
+    const contactCards = JSON.parse(docs.contacts).map((c) =>
+      h("div", { class: "card" }, h("b", {}, c.label), h("div", { class: "small" }, c.note),
+        h("div", { class: "row", style: "margin-top:6px" },
+          h("a", { class: "btn sm", href: c.searchUrl, target: "_blank", rel: "noopener noreferrer" }, "Search on LinkedIn"),
+          c.note ? h("button", { class: "btn ghost sm", onclick: (e) => copyText(c.note, e.target) }, "Copy note") : null)));
+    dr.append(h("details", { class: "drawer-section" }, h("summary", {}, "Contact finder"),
+      h("div", { class: "drawer-section-body" }, contactCards)));
+  }
+  if (docs.answers) {
+    const answerCards = JSON.parse(docs.answers).map((f) =>
+      h("div", { class: "row", style: "margin-bottom:6px" },
+        h("div", { class: "grow" }, h("div", { class: "small mute" }, f.label),
+          h("div", { class: "small" }, f.value.length > 160 ? `${f.value.slice(0, 160)}…` : f.value)),
+        h("button", { class: "btn ghost sm", onclick: (e) => copyText(f.value, e.target) }, "Copy")));
+    dr.append(h("details", { class: "drawer-section" }, h("summary", {}, "Copy panel ready"),
+      h("div", { class: "drawer-section-body" }, answerCards,
+        h("div", { class: "small mute" }, "Crawlboard never submits anything. You press Submit yourself."))));
+  }
 
   if (j.status === "applied" || j.status === "no_response") {
     dr.append(h("h3", {}, "Follow-ups (max 2, a week apart)"));
@@ -499,8 +667,26 @@ async function renderAdd() {
 async function renderLog() {
   const view = $("#view"); view.replaceChildren();
   const ev = await api("/api/events");
-  view.append(h("div", { class: "card" }, h("h2", {}, "Event log (latest 200)"), h("div", { class: "row" }, h("a", { class: "btn ghost sm", href: "/api/export/events.csv" }, "Download all events (CSV)"), h("a", { class: "btn ghost sm", href: "/api/export/jobs.csv" }, "Download all jobs (CSV)")),
-    h("table", {}, h("thead", {}, h("tr", {}, ["When", "Event", "Details"].map((x) => h("th", {}, x)))), h("tbody", {}, ev.map((e) => h("tr", {}, h("td", { class: "small" }, new Date(e.ts).toLocaleString()), h("td", {}, e.type), h("td", { class: "small mute" }, e.detail)))))));
+  const eventDetail = (e) => {
+    if (e.type === "job_issue_reported") {
+      const label = REPORT_LABELS[e.detail?.kind] || e.detail?.kind || "Listing issue";
+      return `${label}${e.detail?.note ? ` · ${e.detail.note}` : ""}`;
+    }
+    return typeof e.detail === "string" ? e.detail : JSON.stringify(e.detail);
+  };
+  const rows = ev.map((e) => h("tr", {},
+    h("td", { class: "small" }, new Date(e.ts).toLocaleString()),
+    h("td", {}, e.type),
+    h("td", { class: "small mute" }, eventDetail(e))));
+  const table = h("table", {},
+    h("thead", {}, h("tr", {}, ["When", "Event", "Details"].map((x) => h("th", {}, x)))),
+    h("tbody", {}, rows));
+  view.append(h("div", { class: "card" },
+    h("h2", {}, "Event log (latest 200)"),
+    h("div", { class: "row" },
+      h("a", { class: "btn ghost sm", href: "/api/export/events.csv" }, "Download all events (CSV)"),
+      h("a", { class: "btn ghost sm", href: "/api/export/jobs.csv" }, "Download all jobs (CSV)")),
+    table));
 }
 
 const RENDER = { today: renderToday, jobs: renderJobs, history: renderHistory, add: renderAdd, companies: renderCompanies, profile: renderProfile, settings: renderSettings, log: renderLog, friends: renderFriends };

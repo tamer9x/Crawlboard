@@ -59,8 +59,13 @@ Open `http://localhost:3010`. Docker binds to `127.0.0.1` by default. Keep it lo
 
 ### v0.6.1 "Job History & AI Providers"
 - Jobs now honor the Active filter, selected Today regions, explicit region choices, and newest-search-first ordering.
+- Today distinguishes all-database totals from the current search and shows saved matches separately from hidden region/title matches.
 - Expired jobs and jobs found more than 14 days ago move to a non-destructive History page; applied, interview, and offer jobs are exempt from age-based archiving.
 - Bring back archived jobs without losing their documents or application history.
+- Each job has a Trust & eligibility passport with source, location, dates, sponsorship evidence, and the last checked link result. Users can save listing issue reports locally; reports are not sent externally.
+- Third-party source listings and employer application links are rechecked before opening, with the result and time recorded for that job; employer-feed job pages open directly.
+- Job details use compact, expandable sections; status actions close the panel, and users can recheck one job post, report an issue to the local event log, and export a generated cover letter as text or PDF.
+- Generated cover-letter and tailored-CV actions show a green ready state.
 - Add encrypted OpenRouter and NVIDIA keys as fallbacks after Gemini, with provider-specific privacy notices and provider connectivity checks.
 - Third-party feed links are no longer presented as employer application links; source listings are checked before opening, and stale We Work Remotely redirects are blocked.
 - “Employer feed” means a job was read from the employer's job system; Crawlboard separately checks the application destination before opening it.
