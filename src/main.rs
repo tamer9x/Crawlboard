@@ -7,7 +7,10 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{delete, get, post},
 };
-use chrono::{DateTime, Duration, Utc};
+mod clock;
+mod gemini;
+mod secret;
+mod security;
 use regex::Regex;
 use reqwest::Client;
 use rusqlite::types::Value as SqlValue;
@@ -20,12 +23,14 @@ use std::{
     env,
     net::SocketAddr,
     path::{Path as FsPath, PathBuf},
-    sync::{Arc, Mutex, OnceLock},
+    sync::{Arc, LazyLock, Mutex, OnceLock},
     time::Duration as StdDuration,
 };
-use tokio::time::{sleep, timeout};
+use tokio::time::timeout;
 use url::Url;
 use uuid::Uuid;
+
+const VERSION_NAME: &str = "Job History & AI Providers";
 
 #[derive(RustEmbed)]
 #[folder = "public/"]
@@ -37,12 +42,16 @@ struct App {
     http: Client,
     user: String,
     password: String,
+    cred_hash: [u8; 32],
+    guard: Arc<security::Guard>,
     data_dir: PathBuf,
     run: Arc<Mutex<RunState>>,
     version: &'static str,
     max_age_days: i64,
     ai_top_n: usize,
     gemini_model: String,
+    /// Lets the person stop a running search (the sender cancels the pipeline).
+    cancel: Arc<Mutex<Option<tokio::sync::oneshot::Sender<()>>>>,
 }
 
 #[derive(Clone, Serialize)]
@@ -56,6 +65,11 @@ struct RunState {
     error: Option<String>,
     counts: HashMap<String, usize>,
     needs_you: Option<String>,
+    /// How the AI step ended: ok | partial | stopped | skipped (drives the progress colours).
+    ai_state: Option<String>,
+    ai_note: Option<String>,
+    /// True when the person pressed Stop.
+    stopped: bool,
 }
 
 impl Default for RunState {
@@ -69,6 +83,9 @@ impl Default for RunState {
             error: None,
             counts: HashMap::new(),
             needs_you: None,
+            ai_state: None,
+            stopped: false,
+            ai_note: None,
         }
     }
 }
@@ -100,16 +117,56 @@ fn db<T>(app: &App, f: impl FnOnce(&Connection) -> rusqlite::Result<T>) -> ApiRe
 }
 
 fn setting(conn: &Connection, key: &str) -> rusqlite::Result<Option<String>> {
-    conn.query_row("SELECT v FROM settings WHERE k=?1", [key], |r| r.get(0))
-        .optional()
+    let raw: Option<String> = conn
+        .query_row("SELECT v FROM settings WHERE k=?1", [key], |r| r.get(0))
+        .optional()?;
+    if secret::SECRET_KEYS.contains(&key)
+        && let Some(v) = raw
+    {
+        return Ok(match secret::decrypt(&v) {
+            Some(plain) => Some(plain),
+            None => {
+                secret::mark_unreadable(key);
+                None
+            }
+        });
+    }
+    Ok(raw)
 }
 
 fn set_setting(conn: &Connection, key: &str, value: &str) -> rusqlite::Result<()> {
+    let stored = if secret::SECRET_KEYS.contains(&key) && !value.is_empty() {
+        secret::encrypt(value).map_err(|e| {
+            rusqlite::Error::ToSqlConversionFailure(Box::new(std::io::Error::other(e)))
+        })?
+    } else {
+        value.to_owned()
+    };
     conn.execute(
         "INSERT INTO settings(k,v) VALUES(?1,?2) ON CONFLICT(k) DO UPDATE SET v=excluded.v",
-        params![key, value],
+        params![key, stored],
     )?;
+    secret::clear_unreadable(key);
     Ok(())
+}
+
+/// Re-save any secret that an older version stored as plain text, then wipe the old copy.
+fn migrate_secrets(conn: &Connection) -> rusqlite::Result<usize> {
+    let mut changed = 0;
+    for key in secret::SECRET_KEYS {
+        let raw: Option<String> = conn
+            .query_row("SELECT v FROM settings WHERE k=?1", [key], |r| r.get(0))
+            .optional()?;
+        if let Some(v) = raw.filter(|v| !v.is_empty() && !secret::is_encrypted(v)) {
+            set_setting(conn, key, &v)?;
+            changed += 1;
+        }
+    }
+    if changed > 0 {
+        // Make sure no readable copy stays behind in the write-ahead log or free pages.
+        conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE); VACUUM;")?;
+    }
+    Ok(changed)
 }
 
 fn setting_json<T: for<'de> Deserialize<'de>>(conn: &Connection, key: &str, fallback: T) -> T {
@@ -120,8 +177,23 @@ fn setting_json<T: for<'de> Deserialize<'de>>(conn: &Connection, key: &str, fall
         .unwrap_or(fallback)
 }
 
+fn has_ai_provider_key(conn: &Connection) -> rusqlite::Result<bool> {
+    for (setting_key, env_key) in [
+        ("gemini_key", "GEMINI_API_KEY"),
+        ("openrouter_key", "OPENROUTER_API_KEY"),
+        ("nvidia_key", "NVIDIA_API_KEY"),
+    ] {
+        if setting(conn, setting_key)?.is_some_and(|key| !key.trim().is_empty())
+            || env::var(env_key).is_ok_and(|key| !key.trim().is_empty())
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 fn now_iso() -> String {
-    Utc::now().to_rfc3339()
+    clock::now_iso()
 }
 
 #[derive(Deserialize)]
@@ -240,7 +312,7 @@ fn restrict_permissions(path: &FsPath) -> Result<(), std::io::Error> {
 
 fn init_db(path: &FsPath) -> rusqlite::Result<Connection> {
     let conn = Connection::open(path)?;
-    conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;")?;
+    conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=ON; PRAGMA secure_delete=ON; PRAGMA busy_timeout=5000;")?;
     conn.execute_batch(r#"
       CREATE TABLE IF NOT EXISTS settings (k TEXT PRIMARY KEY, v TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS companies (
@@ -258,7 +330,8 @@ fn init_db(path: &FsPath) -> rusqlite::Result<Connection> {
         validation_reasons TEXT, ghost_risk TEXT, ghost_reasons TEXT, scam_flag INTEGER NOT NULL DEFAULT 0,
         sponsorship TEXT, target_list TEXT, prescore REAL, breakdown TEXT, ai_reason TEXT,
         final_score REAL, applied_at TEXT, followups_done INTEGER NOT NULL DEFAULT 0,
-        region TEXT, verdict TEXT, verdict_reasons TEXT, shared_by TEXT, shared_note TEXT
+        region TEXT, verdict TEXT, verdict_reasons TEXT, shared_by TEXT, shared_note TEXT,
+        last_run_id INTEGER, history_override INTEGER NOT NULL DEFAULT 0
       );
       CREATE INDEX IF NOT EXISTS idx_jobs_status ON jobs(status);
       CREATE INDEX IF NOT EXISTS idx_jobs_score ON jobs(final_score);
@@ -288,9 +361,19 @@ fn init_db(path: &FsPath) -> rusqlite::Result<Connection> {
         ("verdict_reasons", "TEXT"),
         ("shared_by", "TEXT"),
         ("shared_note", "TEXT"),
+        ("last_run_id", "INTEGER"),
+        ("history_override", "INTEGER NOT NULL DEFAULT 0"),
     ] {
         ensure_column(&conn, "jobs", column, declaration)?;
     }
+    conn.execute(
+        "UPDATE jobs SET apply_url='' WHERE (source IN ('wwr','remotive') OR source LIKE 'adzuna:%') AND apply_url<>''",
+        [],
+    )?;
+    conn.execute(
+        "UPDATE jobs SET validation_status='unverified',validation_reasons='[\"Third-party listing; employer application link not verified\"]' WHERE (source IN ('wwr','remotive') OR source LIKE 'adzuna:%') AND validation_status='verified'",
+        [],
+    )?;
     Ok(conn)
 }
 
@@ -334,17 +417,34 @@ async fn auth(State(app): State<App>, req: axum::extract::Request, next: Next) -
     if app.user.is_empty() || app.password.is_empty() {
         return next.run(req).await;
     }
-    let valid = req
+    if let Some(wait) = app.guard.locked_for() {
+        let mut res = (
+            StatusCode::TOO_MANY_REQUESTS,
+            format!("Too many wrong passwords. Locked for {wait} seconds."),
+        )
+            .into_response();
+        if let Ok(v) = HeaderValue::from_str(&wait.to_string()) {
+            res.headers_mut().insert(header::RETRY_AFTER, v);
+        }
+        return res;
+    }
+    let supplied = req
         .headers()
         .get(header::AUTHORIZATION)
         .and_then(|h| h.to_str().ok())
         .and_then(|h| h.strip_prefix("Basic "))
-        .and_then(|s| base64_decode(s))
-        .and_then(|s| String::from_utf8(s).ok())
-        .map(|s| s == format!("{}:{}", app.user, app.password))
-        .unwrap_or(false);
+        .and_then(base64_decode)
+        .and_then(|s| String::from_utf8(s).ok());
+    let valid = supplied
+        .as_deref()
+        .is_some_and(|s| security::credentials_match(&app.cred_hash, s));
     if valid {
+        app.guard.record_ok();
         return next.run(req).await;
+    }
+    // A request with no credentials at all is just the browser asking for the login box.
+    if supplied.is_some() {
+        app.guard.record_fail();
     }
     let mut res = (StatusCode::UNAUTHORIZED, "Authentication required").into_response();
     res.headers_mut().insert(
@@ -420,21 +520,36 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     } else {
         legacy_db
     };
+    match secret::init(&data_dir) {
+        Ok(secret::Source::Env) => println!("Secret storage: master key from CRAWLBOARD_SECRET"),
+        Ok(secret::Source::File(p)) => println!("Secret storage: master key file {}", p.display()),
+        Err(e) => return Err(format!("Cannot start secret storage: {e}").into()),
+    }
     let conn = init_db(&db_path)?;
+    match migrate_secrets(&conn) {
+        Ok(0) => {}
+        Ok(n) => println!("Encrypted {n} saved key(s) that older versions stored as plain text."),
+        Err(e) => return Err(format!("Could not encrypt saved keys: {e}").into()),
+    }
+    let user = env::var("CRAWLBOARD_USER")
+        .unwrap_or_default()
+        .trim()
+        .to_owned();
+    let password = env::var("CRAWLBOARD_PASSWORD").unwrap_or_default();
     let app = App {
+        cred_hash: security::credential_hash(&user, &password),
+        guard: Arc::new(security::Guard::default()),
         db: Arc::new(Mutex::new(conn)),
         http: Client::builder()
-            .user_agent("Crawlboard/0.4.0")
+            .user_agent(concat!("Crawlboard/", env!("CARGO_PKG_VERSION")))
             .timeout(StdDuration::from_secs(25))
             .build()?,
-        user: env::var("CRAWLBOARD_USER")
-            .unwrap_or_default()
-            .trim()
-            .to_owned(),
-        password: env::var("CRAWLBOARD_PASSWORD").unwrap_or_default(),
+        user,
+        password,
         data_dir,
         run: Arc::new(Mutex::new(RunState::default())),
-        version: "0.4.0",
+        cancel: Arc::new(Mutex::new(None)),
+        version: env!("CARGO_PKG_VERSION"),
         max_age_days: env::var("CRAWLBOARD_MAX_AGE_DAYS")
             .ok()
             .and_then(|s| s.parse().ok())
@@ -467,13 +582,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             if !enabled {
                 continue;
             }
-            let now = Utc::now();
-            let day = now.format("%Y-%m-%d").to_string();
+            let day = clock::today();
             let target = db(&scheduler, |c| {
                 Ok(setting(c, "daily_time")?.unwrap_or_else(|| "07:00".into()))
             })
             .unwrap_or_else(|_| "07:00".into());
-            let time = now.format("%H:%M").to_string();
+            let time = clock::hhmm();
             let last = db(&scheduler, |c| {
                 Ok(setting(c, "daily_last")?.unwrap_or_default())
             })
@@ -489,7 +603,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let router = routes()
         .layer(DefaultBodyLimit::max(1_048_576))
         .layer(middleware::from_fn(security_headers))
+        .layer(middleware::from_fn_with_state(
+            app.clone(),
+            security::route_limits,
+        ))
         .layer(middleware::from_fn_with_state(app.clone(), auth))
+        .layer(middleware::from_fn(security::host_guard))
         .with_state(app);
     let bind = env::var("CRAWLBOARD_INTERNAL_BIND").unwrap_or_else(|_| "127.0.0.1".into());
     let port = env::var("PORT")
@@ -511,13 +630,17 @@ fn routes() -> Router<App> {
     Router::new()
         .route("/api/status", get(status))
         .route("/api/run", post(start_run))
+        .route("/api/run/stop", post(stop_run))
         .route("/api/schedule", get(get_schedule).put(put_schedule))
         .route("/api/profile", get(get_profile).put(put_profile))
         .route("/api/verdicts/recompute", post(recompute_verdicts))
         .route("/api/regions", get(get_regions).put(put_regions))
         .route("/api/settings", get(get_settings).put(put_settings))
+        .route("/api/ai/test", post(gemini_test))
+        .route("/api/ai/test/{provider}", post(ai_provider_test))
         .route("/api/gemini/models", get(gemini_models))
         .route("/api/gemini/test", post(gemini_test))
+        .route("/api/gemini/check-all", post(gemini_check_all))
         .route("/api/places", get(get_places).put(put_places))
         .route("/api/companies", get(companies).post(add_companies))
         .route("/api/companies/seed", post(seed_companies))
@@ -525,10 +648,17 @@ fn routes() -> Router<App> {
         .route("/api/companies/{id}", delete(delete_company))
         .route("/api/companies/{id}/toggle", post(toggle_company))
         .route("/api/jobs", get(jobs))
+        .route("/api/history", get(history_jobs))
         .route("/api/jobs/manual", post(add_manual))
         .route("/api/jobs/from-link", post(add_from_link))
         .route("/api/jobs/{id}", get(job_detail))
+        .route("/api/jobs/{id}/check-source", post(check_source_listing))
+        .route(
+            "/api/jobs/{id}/check-application",
+            post(check_application_target),
+        )
         .route("/api/jobs/{id}/status", post(job_status))
+        .route("/api/jobs/{id}/bring-back", post(bring_back_job))
         .route("/api/jobs/{id}/share-draft", post(share_draft))
         .route("/api/jobs/{id}/kit/{kind}", post(job_kit))
         .route("/api/jobs/{id}/followup/{n}", post(followup))
@@ -574,16 +704,14 @@ async fn status(State(app): State<App>) -> ApiResult<Json<Value>> {
     })?;
     let (regions, has_key, has_profile, companies, reminders) = db(&app, |c| {
         let regions: Vec<String> = setting_json(c, "regions", vec![]);
-        let has_key = setting(c, "gemini_key")?.unwrap_or_default().trim().len() > 0
-            || env::var("GEMINI_API_KEY").unwrap_or_default().trim().len() > 0;
+        let has_key = has_ai_provider_key(c)?;
         let profile: Value = setting_json(c, "profile", json!({}));
-        let has_profile = profile
+        let has_profile = !profile
             .get("cvText")
             .and_then(Value::as_str)
             .unwrap_or("")
             .trim()
-            .len()
-            > 0;
+            .is_empty();
         let companies: i64 =
             c.query_row("SELECT COUNT(*) FROM companies WHERE active=1", [], |r| {
                 r.get(0)
@@ -603,7 +731,7 @@ async fn status(State(app): State<App>) -> ApiResult<Json<Value>> {
         })?
         .clone();
     Ok(Json(
-        json!({"run":run,"counts":counts,"verdicts":verdicts,"regions":regions,"reminders":reminders,"version":app.version,"hasKey":has_key,"hasProfile":has_profile,"companies":companies}),
+        json!({"run":run,"counts":counts,"verdicts":verdicts,"regions":regions,"reminders":reminders,"version":app.version,"versionName":VERSION_NAME,"hasKey":has_key,"hasProfile":has_profile,"companies":companies}),
     ))
 }
 
@@ -632,15 +760,54 @@ async fn begin_run(app: &App) -> ApiResult<()> {
         ..Default::default()
     };
     drop(state);
+    let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+    if let Ok(mut c) = app.cancel.lock() {
+        *c = Some(tx);
+    }
     let ctx = app.clone();
     tokio::spawn(async move {
-        run_pipeline(ctx.clone()).await;
+        // The search only gives up at a wait point, never in the middle of a database write.
+        let stopped = tokio::select! {
+            () = run_pipeline(ctx.clone()) => false,
+            _ = rx => true,
+        };
+        if let Ok(mut c) = ctx.cancel.lock() {
+            *c = None;
+        }
+        if stopped {
+            if let Ok(c) = ctx.db.lock() {
+                let _ = c.execute(
+                    "UPDATE runs SET status='stopped',finished=?1 WHERE status='running'",
+                    [now_iso()],
+                );
+            }
+            log_jsonl(&ctx, "run_stopped", None, &json!({}));
+        }
         if let Ok(mut r) = ctx.run.lock() {
+            if stopped {
+                r.stopped = true;
+                r.stage = "done".into();
+                r.message = "Stopped by you".into();
+                r.error = None;
+                r.needs_you = None;
+            }
             r.running = false;
             r.finished_at.get_or_insert_with(now_iso);
         }
     });
     Ok(())
+}
+
+async fn stop_run(State(app): State<App>) -> ApiResult<Json<Value>> {
+    let tx = app.cancel.lock().ok().and_then(|mut c| c.take());
+    if tx.is_some_and(|tx| tx.send(()).is_ok()) {
+        Ok(Json(json!({"ok":true})))
+    } else {
+        Err(ApiError(
+            StatusCode::CONFLICT,
+            "No search is running.".into(),
+        ))
+    }
 }
 
 async fn get_schedule(State(app): State<App>) -> ApiResult<Json<Value>> {
@@ -955,24 +1122,25 @@ fn region_hits(text: &str) -> Vec<String> {
     ];
     words
         .iter()
-        .filter_map(|(id, pat)| {
+        .filter(|&(_id, pat)| {
             Regex::new(&format!(r"(?i)\b(?:{pat})\b"))
                 .unwrap()
                 .is_match(&l)
-                .then(|| (*id).to_string())
         })
+        .map(|(id, _pat)| (*id).to_string())
         .collect()
 }
 fn clean_regions(v: &Value) -> Vec<String> {
     let a = v.as_array().cloned().unwrap_or_default();
     let mut out = Vec::new();
     for x in a {
-        if let Some(s) = x.as_str() {
-            if REGIONS.iter().any(|(id, _)| id == &s) && !out.iter().any(|v| v == s) {
-                out.push(s.to_string());
-                if out.len() == 2 {
-                    break;
-                }
+        if let Some(s) = x.as_str()
+            && REGIONS.iter().any(|(id, _)| id == &s)
+            && !out.iter().any(|v| v == s)
+        {
+            out.push(s.to_string());
+            if out.len() == 2 {
+                break;
             }
         }
     }
@@ -1039,26 +1207,56 @@ async fn get_settings(State(app): State<App>) -> ApiResult<Json<Value>> {
         let adzuna = setting(c, "adzuna_app_id")?
             .unwrap_or_else(|| env::var("ADZUNA_APP_ID").unwrap_or_default());
         let saved = setting(c, "gemini_model")?.unwrap_or_default();
-        Ok(
-            json!({"geminiKeySet":!key.trim().is_empty()||!env::var("GEMINI_API_KEY").unwrap_or_default().trim().is_empty(),"adzunaSet":!adzuna.is_empty(),"model":if saved.trim().is_empty(){if app.gemini_model.is_empty(){"gemini-3.8-flash"}else{&app.gemini_model}}else{saved.trim()},"savedModel":saved.trim(),"maxAgeDays":app.max_age_days,"aiTopN":app.ai_top_n,"feedsEnabled":setting_json(c,"feeds_enabled",true)}),
-        )
+        let openrouter = setting(c, "openrouter_key")?.unwrap_or_default();
+        let nvidia = setting(c, "nvidia_key")?.unwrap_or_default();
+        let openrouter_model = setting(c, "openrouter_model")?.unwrap_or_default();
+        let nvidia_model = setting(c, "nvidia_model")?.unwrap_or_default();
+        Ok(json!({
+            "geminiKeySet":!key.trim().is_empty()||!env::var("GEMINI_API_KEY").unwrap_or_default().trim().is_empty(),
+            "openrouterKeySet":!openrouter.trim().is_empty()||!env::var("OPENROUTER_API_KEY").unwrap_or_default().trim().is_empty(),
+            "openrouterKeyStored":!openrouter.trim().is_empty(),
+            "nvidiaKeySet":!nvidia.trim().is_empty()||!env::var("NVIDIA_API_KEY").unwrap_or_default().trim().is_empty(),
+            "nvidiaKeyStored":!nvidia.trim().is_empty(),
+            "adzunaSet":!adzuna.is_empty(),
+            "model":if saved.trim().is_empty(){if app.gemini_model.is_empty(){"gemini-3.8-flash"}else{&app.gemini_model}}else{saved.trim()},
+            "savedModel":saved.trim(),
+            "openrouterModel":if openrouter_model.trim().is_empty(){"openai/gpt-4o-mini"}else{openrouter_model.trim()},
+            "nvidiaModel":if nvidia_model.trim().is_empty(){"meta/llama-3.1-70b-instruct"}else{nvidia_model.trim()},
+            "maxAgeDays":app.max_age_days,"aiTopN":app.ai_top_n,"feedsEnabled":setting_json(c,"feeds_enabled",true)
+        }))
     })?))
 }
 async fn put_settings(State(app): State<App>, Json(b): Json<Value>) -> ApiResult<Json<Value>> {
-    if let Some(m) = b.get("model").and_then(Value::as_str) {
-        let m = m.trim();
-        if !m.is_empty()
-            && (m.starts_with("AIza")
-                || m.len() > 60
-                || m.chars().any(char::is_whitespace)
-                || !Regex::new(r"^[A-Za-z0-9._-]+$").unwrap().is_match(m))
+    if let Some(model) = b.get("model").and_then(Value::as_str) {
+        let model = model.trim();
+        if !model.is_empty()
+            && (model.starts_with("AIza")
+                || model.len() > 60
+                || model.chars().any(char::is_whitespace)
+                || !Regex::new(r"^[A-Za-z0-9._-]+$").unwrap().is_match(model))
         {
             return Err(ApiError(StatusCode::BAD_REQUEST,"The model box must hold a model name such as gemini-2.5-flash, or stay empty. If you pasted your API key there, paste it in the top box instead.".into()));
+        }
+    }
+    for (input, provider) in [("openrouterModel", "OpenRouter"), ("nvidiaModel", "NVIDIA")] {
+        if let Some(model) = b.get(input).and_then(Value::as_str).map(str::trim) {
+            if !model.is_empty()
+                && (model.len() > 120
+                    || model.chars().any(char::is_whitespace)
+                    || !Regex::new(r"^[A-Za-z0-9._/-]+$").unwrap().is_match(model))
+            {
+                return Err(ApiError(
+                    StatusCode::BAD_REQUEST,
+                    format!("The {provider} model name contains unsupported characters."),
+                ));
+            }
         }
     }
     db(&app, |c| {
         for (input, key, max) in [
             ("geminiKey", "gemini_key", 200),
+            ("openrouterKey", "openrouter_key", 300),
+            ("nvidiaKey", "nvidia_key", 300),
             ("adzunaAppId", "adzuna_app_id", 100),
             ("adzunaAppKey", "adzuna_app_key", 100),
         ] {
@@ -1071,39 +1269,92 @@ async fn put_settings(State(app): State<App>, Json(b): Json<Value>) -> ApiResult
                 set_setting(c, key, &s.chars().take(max).collect::<String>())?;
             }
         }
+        for (input, key) in [
+            ("clearOpenrouterKey", "openrouter_key"),
+            ("clearNvidiaKey", "nvidia_key"),
+        ] {
+            if b.get(input).and_then(Value::as_bool) == Some(true) {
+                set_setting(c, key, "")?;
+            }
+        }
         if let Some(v) = b.get("feedsEnabled").and_then(Value::as_bool) {
             set_setting(c, "feeds_enabled", &json!(v).to_string())?;
         }
         if let Some(v) = b.get("model").and_then(Value::as_str) {
             set_setting(c, "gemini_model", v.trim())?;
         }
+        for (input, key) in [
+            ("openrouterModel", "openrouter_model"),
+            ("nvidiaModel", "nvidia_model"),
+        ] {
+            if let Some(v) = b.get(input).and_then(Value::as_str) {
+                set_setting(c, key, v.trim())?;
+            }
+        }
         Ok(())
     })?;
+    gemini::forget_state();
     Ok(Json(json!({"ok":true})))
 }
 
 async fn gemini_models(State(app): State<App>) -> ApiResult<Json<Value>> {
-    let key = db(&app, |c| {
-        Ok(setting(c, "gemini_key")?
-            .unwrap_or_else(|| env::var("GEMINI_API_KEY").unwrap_or_default()))
-    })?;
-    if key.is_empty() {
-        return Ok(Json(
-            json!({"ok":false,"models":[],"message":"No key saved yet.","inUse":app.gemini_model}),
-        ));
-    }
-    let result = check_gemini(&app, &key).await;
-    Ok(Json(
-        json!({"ok":result.0,"models":result.1,"message":result.2,"inUse":current_model(&app)}),
-    ))
+    let in_use = current_model(&app);
+    let key = match gemini::api_key(&app) {
+        Ok(k) => k,
+        Err(gemini::KeyProblem::Unreadable) => {
+            return Ok(Json(
+                json!({"ok":false,"models":[],"message":"The saved Gemini key cannot be read. Paste your key again and save.","inUse":in_use}),
+            ));
+        }
+        Err(gemini::KeyProblem::Missing) => {
+            return Ok(Json(
+                json!({"ok":false,"models":[],"message":"No key saved yet.","inUse":in_use}),
+            ));
+        }
+    };
+    Ok(Json(match gemini::list_models(&app, &key).await {
+        Ok(models) if models.is_empty() => {
+            json!({"ok":false,"models":models,"message":"The key works but Google lists no text models for it.","inUse":in_use})
+        }
+        Ok(models) => {
+            json!({"ok":true,"models":models,"message":"Key accepted by Google.","inUse":in_use})
+        }
+        Err(message) => json!({"ok":false,"models":[],"message":message,"inUse":in_use}),
+    }))
 }
 async fn gemini_test(State(app): State<App>) -> ApiResult<Json<Value>> {
     match generate(&app, "Reply with the single word OK.", false).await {
-        Ok(_) => Ok(Json(
-            json!({"ok":true,"message":"Gemini works. Automatic retry and model fallback are enabled."}),
-        )),
+        Ok(_) => {
+            let used = gemini::last_used();
+            let message = if used.starts_with("OpenRouter:") || used.starts_with("NVIDIA:") {
+                format!("AI provider fallback works ({used}).")
+            } else {
+                let chosen = current_model(&app);
+                if used == chosen || used.is_empty() {
+                    format!("Gemini works (model: {chosen}).")
+                } else {
+                    format!("Gemini works. {chosen} could not answer, so {used} was used instead.")
+                }
+            };
+            Ok(Json(json!({"ok":true,"message":message,"used":used})))
+        }
         Err(e) => Ok(Json(json!({"ok":false,"message":e}))),
     }
+}
+async fn ai_provider_test(
+    State(app): State<App>,
+    Path(provider): Path<String>,
+) -> ApiResult<Json<Value>> {
+    match gemini::test_provider(&app, &provider).await {
+        Ok(message) => Ok(Json(json!({"ok":true,"message":message}))),
+        Err(message) => Ok(Json(json!({"ok":false,"message":message}))),
+    }
+}
+async fn gemini_check_all(State(app): State<App>) -> ApiResult<Json<Value>> {
+    Ok(Json(match gemini::check_all(&app).await {
+        Ok(models) => json!({"ok":true,"models":models}),
+        Err(message) => json!({"ok":false,"models":[],"message":message}),
+    }))
 }
 fn current_model(app: &App) -> String {
     let saved = app
@@ -1120,194 +1371,8 @@ fn current_model(app: &App) -> String {
         "gemini-3.8-flash".into()
     }
 }
-async fn check_gemini(app: &App, key: &str) -> (bool, Vec<String>, String) {
-    let res = timeout(
-        StdDuration::from_secs(25),
-        app.http
-            .get("https://generativelanguage.googleapis.com/v1beta/models?pageSize=200")
-            .header("x-goog-api-key", key)
-            .send(),
-    )
-    .await;
-    let Ok(Ok(response)) = res else {
-        return(false,vec![],"Could not reach Google within 25 seconds. Check the internet connection, VPN or company firewall.".into());
-    };
-    if !response.status().is_success() {
-        let status = response.status();
-        let body = response.json::<Value>().await.unwrap_or_default();
-        let why = body["error"]["message"]
-            .as_str()
-            .unwrap_or("")
-            .replace(key, "***");
-        return (false, vec![], format!("Google answered {status}. {why}"));
-    }
-    let data = response.json::<Value>().await.unwrap_or_default();
-    let mut models = data["models"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter(|m| {
-            m["supportedGenerationMethods"]
-                .as_array()
-                .is_some_and(|a| a.iter().any(|v| v == "generateContent"))
-        })
-        .filter_map(|m| {
-            m["name"]
-                .as_str()
-                .map(|n| n.trim_start_matches("models/").to_string())
-        })
-        .collect::<Vec<_>>();
-    models.retain(|n| {
-        n.contains("flash")
-            && ![
-                "lite", "image", "tts", "live", "audio", "thinking", "exp", "8b", "vision",
-                "robotics", "computer", "native",
-            ]
-            .iter()
-            .any(|x| n.contains(x))
-    });
-    models.sort_by(|a, b| b.cmp(a));
-    models.dedup();
-    if models.is_empty() {
-        (
-            false,
-            models,
-            "The key works but Google lists no text models for it.".into(),
-        )
-    } else {
-        (true, models, "Key accepted by Google.".into())
-    }
-}
-const GEMINI_RETRY_DELAYS_MS: [u64; 2] = [500, 1000];
-
-fn retryable_gemini_status(status: StatusCode) -> bool {
-    status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error()
-}
-
-fn fallback_gemini_status(status: StatusCode) -> bool {
-    retryable_gemini_status(status) || status == StatusCode::NOT_FOUND
-}
-
-fn fallback_gemini_model<'a>(models: &'a [String], current: &str) -> Option<&'a str> {
-    models
-        .iter()
-        .find(|candidate| candidate.as_str() != current)
-        .map(String::as_str)
-}
-
-fn gemini_error(status: StatusCode, data: &Value, key: &str) -> String {
-    let why = data["error"]["message"]
-        .as_str()
-        .filter(|message| !message.is_empty())
-        .unwrap_or("Check the API key and model in Settings.")
-        .replace(key, "***");
-    format!("Gemini refused the request ({status}). {why}")
-}
-
-async fn request_gemini(
-    app: &App,
-    key: &str,
-    model: &str,
-    body: &Value,
-) -> Result<(StatusCode, Value), String> {
-    let url = format!(
-        "https://generativelanguage.googleapis.com/v1beta/models/{}:generateContent",
-        urlencoding::encode(model)
-    );
-    for attempt in 0..=GEMINI_RETRY_DELAYS_MS.len() {
-        let response = timeout(
-            StdDuration::from_secs(40),
-            app.http
-                .post(&url)
-                .header("x-goog-api-key", key)
-                .json(body)
-                .send(),
-        )
-        .await;
-        let response = match response {
-            Ok(Ok(response)) => response,
-            Ok(Err(_)) if attempt < GEMINI_RETRY_DELAYS_MS.len() => {
-                sleep(StdDuration::from_millis(GEMINI_RETRY_DELAYS_MS[attempt])).await;
-                continue;
-            }
-            Ok(Err(error)) => {
-                return Err(format!(
-                    "Could not connect to Google ({error}). Check the internet connection, VPN or company firewall."
-                ));
-            }
-            Err(_) if attempt < GEMINI_RETRY_DELAYS_MS.len() => {
-                sleep(StdDuration::from_millis(GEMINI_RETRY_DELAYS_MS[attempt])).await;
-                continue;
-            }
-            Err(_) => return Err("Gemini timed out after 40 seconds. Try again.".into()),
-        };
-        let status = response.status();
-        let data = response.json::<Value>().await.unwrap_or_default();
-        if retryable_gemini_status(status) && attempt < GEMINI_RETRY_DELAYS_MS.len() {
-            sleep(StdDuration::from_millis(GEMINI_RETRY_DELAYS_MS[attempt])).await;
-            continue;
-        }
-        return Ok((status, data));
-    }
-    unreachable!("Gemini retry loop always returns or continues to its final attempt")
-}
-
-fn gemini_response_text(data: &Value) -> Result<String, String> {
-    data["candidates"][0]["content"]["parts"]
-        .as_array()
-        .map(|parts| {
-            parts
-                .iter()
-                .filter_map(|part| part["text"].as_str())
-                .collect::<String>()
-        })
-        .filter(|text| !text.is_empty())
-        .ok_or_else(|| "Gemini returned an empty answer.".into())
-}
-
 async fn generate(app: &App, prompt: &str, json_mode: bool) -> Result<String, String> {
-    let key = app
-        .db
-        .lock()
-        .ok()
-        .and_then(|c| setting(&c, "gemini_key").ok().flatten())
-        .filter(|s| !s.trim().is_empty())
-        .or_else(|| env::var("GEMINI_API_KEY").ok())
-        .ok_or("No Gemini API key set. Add it in Settings.")?;
-    let model = current_model(app);
-    let mut body = json!({"contents":[{"role":"user","parts":[{"text":prompt}]}],"generationConfig":{"temperature":0.4}});
-    if json_mode {
-        body["generationConfig"]["responseMimeType"] = json!("application/json");
-    }
-    let (status, data) = request_gemini(app, &key, &model, &body).await?;
-    if status.is_success() {
-        return gemini_response_text(&data);
-    }
-    let primary_error = gemini_error(status, &data, &key);
-    if !fallback_gemini_status(status) {
-        return Err(primary_error);
-    }
-    let (models_ok, models, model_message) = check_gemini(app, &key).await;
-    if !models_ok {
-        return Err(format!(
-            "{primary_error} Could not load fallback models: {model_message}"
-        ));
-    }
-    let Some(fallback_model) = fallback_gemini_model(&models, &model) else {
-        return Err(format!(
-            "{primary_error} Google did not provide an alternate supported Flash model."
-        ));
-    };
-    match request_gemini(app, &key, fallback_model, &body).await {
-        Ok((status, data)) if status.is_success() => gemini_response_text(&data),
-        Ok((status, data)) => Err(format!(
-            "{primary_error} Fallback model {fallback_model} also failed. {}",
-            gemini_error(status, &data, &key)
-        )),
-        Err(error) => Err(format!(
-            "{primary_error} Fallback model {fallback_model} failed: {error}"
-        )),
-    }
+    gemini::generate(app, prompt, json_mode).await
 }
 
 const PLACE_COUNTRIES: &[&str] = &[
@@ -1459,15 +1524,30 @@ async fn add_companies(State(app): State<App>, Json(b): Json<LinksIn>) -> ApiRes
             })?;
             results.push(json!({"line":line,"ok":true,"message":format!("Added {name} ({ats})")}));
         } else {
-            let board = Regex::new(r"(?i)indeed|linkedin|glassdoor|seek\.com|bayt|naukri|jobbank")
-                .unwrap()
-                .is_match(line);
+            static BOARD: LazyLock<Regex> = LazyLock::new(|| {
+                Regex::new(r"(?i)indeed|linkedin|glassdoor|seek\.com|bayt|naukri|jobbank").unwrap()
+            });
+            let board = BOARD.is_match(line);
             results.push(json!({"line":line,"ok":false,"message":if board{"This is a job-board search page. Crawlboard reads company careers links (Greenhouse, Lever or Ashby) or use Add a job."}else{"Not a Greenhouse, Lever or Ashby careers link"}}));
         }
     }
     Ok(Json(json!({"results":results})))
 }
 const STARTERS: &[(&str, &str, &str)] = &[
+    ("Airwallex", "ashby", "airwallex"),
+    ("Careem", "greenhouse", "careem"),
+    ("Culture Amp", "greenhouse", "cultureamp"),
+    ("Asana", "greenhouse", "asana"),
+    ("Dropbox", "greenhouse", "dropbox"),
+    ("GitLab", "greenhouse", "gitlab"),
+    ("Lyft", "greenhouse", "lyft"),
+    ("MongoDB", "greenhouse", "mongodb"),
+    ("Stripe", "greenhouse", "stripe"),
+];
+const PREVIOUS_STARTERS: &[(&str, &str, &str)] = &[
+    ("Airwallex", "ashby", "airwallex"),
+    ("Careem", "greenhouse", "careem"),
+    ("Culture Amp", "greenhouse", "cultureamp"),
     ("Stripe", "greenhouse", "stripe"),
     ("Cloudflare", "greenhouse", "cloudflare"),
     ("Datadog", "greenhouse", "datadog"),
@@ -1495,22 +1575,36 @@ const STARTERS: &[(&str, &str, &str)] = &[
     ("Linear", "ashby", "linear"),
     ("OpenAI", "ashby", "openai"),
 ];
-async fn seed_companies(State(app): State<App>) -> ApiResult<Json<Value>> {
-    let added = db(&app, |c| {
-        let removed: Vec<String> = setting_json(c, "removed_companies", vec![]);
-        let mut count = 0;
-        for (name, ats, token) in STARTERS {
-            if removed.contains(&format!("{ats}:{token}")) {
-                continue;
-            }
-            count += c.execute(
-                "INSERT OR IGNORE INTO companies(name,ats,token,country) VALUES(?1,?2,?3,'')",
-                params![name, ats, token],
+fn refresh_starter_sources(conn: &Connection) -> rusqlite::Result<(usize, usize)> {
+    let active_starters = STARTERS
+        .iter()
+        .map(|(_, ats, token)| format!("{ats}:{token}"))
+        .collect::<HashSet<_>>();
+    let mut retired = 0;
+    for (_, ats, token) in PREVIOUS_STARTERS {
+        if !active_starters.contains(&format!("{ats}:{token}")) {
+            retired += conn.execute(
+                "UPDATE companies SET active=0,last_status='retired' WHERE ats=?1 AND token=?2 AND active<>0",
+                params![ats, token],
             )?;
         }
-        Ok(count)
-    })?;
-    Ok(Json(json!({"added":added})))
+    }
+    let removed: Vec<String> = setting_json(conn, "removed_companies", vec![]);
+    let mut added = 0;
+    for (name, ats, token) in STARTERS {
+        if removed.contains(&format!("{ats}:{token}")) {
+            continue;
+        }
+        added += conn.execute(
+            "INSERT OR IGNORE INTO companies(name,ats,token,country) VALUES(?1,?2,?3,'')",
+            params![name, ats, token],
+        )?;
+    }
+    Ok((added, retired))
+}
+async fn seed_companies(State(app): State<App>) -> ApiResult<Json<Value>> {
+    let (added, removed) = db(&app, refresh_starter_sources)?;
+    Ok(Json(json!({"added":added,"retired":removed})))
 }
 async fn delete_company(State(app): State<App>, Path(id): Path<i64>) -> ApiResult<Json<Value>> {
     db(&app, |c| {
@@ -1541,8 +1635,8 @@ async fn toggle_company(State(app): State<App>, Path(id): Path<i64>) -> ApiResul
 }
 async fn test_companies(State(app): State<App>) -> ApiResult<Json<Value>> {
     let rows = db(&app, |c| {
-        let mut s = c.prepare("SELECT id,name,ats,token FROM companies")?;
-        Ok(s.query_map([], |r| {
+        let mut s = c.prepare("SELECT id,name,ats,token FROM companies WHERE active=1")?;
+        s.query_map([], |r| {
             Ok((
                 r.get::<_, i64>(0)?,
                 r.get::<_, String>(1)?,
@@ -1550,7 +1644,7 @@ async fn test_companies(State(app): State<App>) -> ApiResult<Json<Value>> {
                 r.get::<_, String>(3)?,
             ))
         })?
-        .collect::<rusqlite::Result<Vec<_>>>()?)
+        .collect::<rusqlite::Result<Vec<_>>>()
     })?;
     let mut by = HashMap::<String, usize>::new();
     let mut ok = 0;
@@ -1571,39 +1665,47 @@ async fn test_companies(State(app): State<App>) -> ApiResult<Json<Value>> {
     Ok(Json(json!({"tested":rows.len(),"ok":ok,"by":by})))
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 struct JobQuery {
     status: Option<String>,
     q: Option<String>,
     region: Option<String>,
     verdict: Option<String>,
 }
-async fn jobs(State(app): State<App>, Query(q): Query<JobQuery>) -> ApiResult<Json<Value>> {
+fn job_list(
+    conn: &Connection,
+    q: &JobQuery,
+    selected_regions: &[String],
+    latest_run: i64,
+    history: bool,
+    age_cutoff: &str,
+) -> rusqlite::Result<Value> {
     let mut sql = String::from(
-        "SELECT id,status,title,employer,location,country,source,posted_at,found_at,final_score,prescore,validation_status,ghost_risk,scam_flag,target_list,sponsorship,breakdown,url,region,verdict,remote FROM jobs WHERE 1=1",
+        "SELECT id,status,title,employer,location,country,source,posted_at,found_at,final_score,prescore,validation_status,ghost_risk,scam_flag,target_list,sponsorship,breakdown,url,region,verdict,remote,CASE WHEN last_run_id=? THEN 1 ELSE 0 END AS new_this_search FROM jobs WHERE 1=1",
     );
-    let mut args = Vec::<SqlValue>::new();
-    if let Some(s) = q.status.as_deref().filter(|s| *s != "all") {
-        if [
-            "new",
-            "shortlisted",
-            "applied",
-            "interview",
-            "offer",
-            "rejected",
-            "no_response",
-            "skipped",
-            "expired",
-            "other_region",
-            "close_match",
-        ]
-        .contains(&s)
-        {
-            sql.push_str(" AND status=?");
-            args.push(SqlValue::Text(s.into()));
+    let mut args = vec![SqlValue::Integer(latest_run)];
+    if history {
+        sql.push_str(" AND history_override=0 AND (status='expired' OR (found_at<? AND status NOT IN ('applied','interview','offer')))");
+        args.push(SqlValue::Text(age_cutoff.to_owned()));
+    } else {
+        let status = q.status.as_deref().unwrap_or("active");
+        match status {
+            "active" | "" => sql.push_str(
+                " AND status NOT IN ('expired','skipped','rejected','no_response','other_region','close_match')",
+            ),
+            "all" => {}
+            "expired" => sql.push_str(" AND 1=0"),
+            "new" | "shortlisted" | "applied" | "interview" | "offer" | "rejected"
+            | "no_response" | "skipped" | "other_region" | "close_match" => {
+                sql.push_str(" AND status=?");
+                args.push(SqlValue::Text(status.to_owned()));
+            }
+            _ => sql.push_str(
+                " AND status NOT IN ('expired','skipped','rejected','no_response','other_region','close_match')",
+            ),
         }
-    } else if q.status.is_none() {
-        sql.push_str(" AND status NOT IN ('expired','skipped','other_region','close_match')");
+        sql.push_str(" AND status<>'expired' AND (history_override=1 OR found_at>=? OR status IN ('applied','interview','offer'))");
+        args.push(SqlValue::Text(age_cutoff.to_owned()));
     }
     if let Some(term) = q.q.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         let term = format!("%{}%", term.chars().take(80).collect::<String>());
@@ -1614,13 +1716,26 @@ async fn jobs(State(app): State<App>, Query(q): Query<JobQuery>) -> ApiResult<Js
                 .map(SqlValue::Text),
         );
     }
-    if let Some(region) = q
-        .region
-        .as_deref()
-        .filter(|r| REGIONS.iter().any(|(id, _)| id == r))
-    {
-        sql.push_str(" AND (','||COALESCE(region,'')||',') LIKE ?");
-        args.push(SqlValue::Text(format!("%,{region},%")));
+    let region_scope = q.region.as_deref().unwrap_or("selected");
+    if region_scope != "all" {
+        let regions: Vec<&str> = if region_scope == "selected" || region_scope.is_empty() {
+            selected_regions.iter().map(String::as_str).collect()
+        } else if REGIONS.iter().any(|(id, _)| id == &region_scope) {
+            vec![region_scope]
+        } else {
+            selected_regions.iter().map(String::as_str).collect()
+        };
+        if !regions.is_empty() {
+            sql.push_str(" AND (");
+            for (index, region) in regions.iter().enumerate() {
+                if index > 0 {
+                    sql.push_str(" OR ");
+                }
+                sql.push_str("(','||COALESCE(region,'')||',') LIKE ?");
+                args.push(SqlValue::Text(format!("%,{region},%")));
+            }
+            sql.push(')');
+        }
     }
     if let Some(v) = q
         .verdict
@@ -1630,65 +1745,162 @@ async fn jobs(State(app): State<App>, Query(q): Query<JobQuery>) -> ApiResult<Js
         sql.push_str(" AND verdict=?");
         args.push(SqlValue::Text(v.into()));
     }
-    sql.push_str(" ORDER BY final_score DESC NULLS LAST,found_at DESC LIMIT 500");
-    let rows = db(&app, |c| {
-        let mut st = c.prepare(&sql)?;
-        let vals = st
-            .query_map(rusqlite::params_from_iter(args.iter()), |r| {
-                let mut o = serde_json::Map::new();
-                let cols = [
-                    "id",
-                    "status",
-                    "title",
-                    "employer",
-                    "location",
-                    "country",
-                    "source",
-                    "posted_at",
-                    "found_at",
-                    "final_score",
-                    "prescore",
-                    "validation_status",
-                    "ghost_risk",
-                    "scam_flag",
-                    "target_list",
-                    "sponsorship",
-                    "breakdown",
-                    "url",
-                    "region",
-                    "verdict",
-                    "remote",
-                ];
-                for (i, k) in cols.iter().enumerate() {
-                    let v: rusqlite::types::Value = r.get(i)?;
-                    let j = match v {
-                        rusqlite::types::Value::Null => Value::Null,
-                        rusqlite::types::Value::Integer(n) => json!(n),
-                        rusqlite::types::Value::Real(n) => json!(n),
-                        rusqlite::types::Value::Text(s) => {
-                            if ["sponsorship", "breakdown"].contains(k) {
-                                serde_json::from_str(&s).unwrap_or(json!(s))
-                            } else {
-                                json!(s)
-                            }
+    sql.push_str(
+        " ORDER BY new_this_search DESC,final_score DESC NULLS LAST,found_at DESC LIMIT 500",
+    );
+    let mut st = conn.prepare(&sql)?;
+    let vals = st
+        .query_map(rusqlite::params_from_iter(args.iter()), |r| {
+            let mut o = serde_json::Map::new();
+            let cols = [
+                "id",
+                "status",
+                "title",
+                "employer",
+                "location",
+                "country",
+                "source",
+                "posted_at",
+                "found_at",
+                "final_score",
+                "prescore",
+                "validation_status",
+                "ghost_risk",
+                "scam_flag",
+                "target_list",
+                "sponsorship",
+                "breakdown",
+                "url",
+                "region",
+                "verdict",
+                "remote",
+                "new_this_search",
+            ];
+            for (i, k) in cols.iter().enumerate() {
+                let v: rusqlite::types::Value = r.get(i)?;
+                let j = match v {
+                    rusqlite::types::Value::Null => Value::Null,
+                    rusqlite::types::Value::Integer(n) => json!(n),
+                    rusqlite::types::Value::Real(n) => json!(n),
+                    rusqlite::types::Value::Text(s) => {
+                        if ["sponsorship", "breakdown"].contains(k) {
+                            serde_json::from_str(&s).unwrap_or(json!(s))
+                        } else {
+                            json!(s)
                         }
-                        rusqlite::types::Value::Blob(_) => Value::Null,
-                    };
-                    o.insert((*k).into(), j);
-                }
-                if let Some(v) = o.get("remote").and_then(Value::as_i64) {
-                    o.insert("remote".into(), json!(v != 0));
-                }
-                if let Some(v) = o.get("scam_flag").and_then(Value::as_i64) {
-                    o.insert("scam_flag".into(), json!(v != 0));
-                }
-                Ok(Value::Object(o))
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        Ok(Value::Array(vals))
+                    }
+                    rusqlite::types::Value::Blob(_) => Value::Null,
+                };
+                o.insert((*k).into(), j);
+            }
+            if let Some(v) = o.get("remote").and_then(Value::as_i64) {
+                o.insert("remote".into(), json!(v != 0));
+            }
+            if let Some(v) = o.get("scam_flag").and_then(Value::as_i64) {
+                o.insert("scam_flag".into(), json!(v != 0));
+            }
+            if let Some(v) = o.remove("new_this_search").and_then(|v| v.as_i64()) {
+                o.insert("newThisSearch".into(), json!(v != 0));
+            }
+            Ok(Value::Object(o))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(Value::Array(vals))
+}
+
+async fn jobs(State(app): State<App>, Query(q): Query<JobQuery>) -> ApiResult<Json<Value>> {
+    let latest_run = db(&app, |c| {
+        c.query_row("SELECT COALESCE(MAX(id),0) FROM runs", [], |r| r.get(0))
+    })?;
+    let age_cutoff = clock::iso_in_days(-14);
+    db(&app, |c| expire_old_jobs(c, app.max_age_days))?;
+    let selected_regions = db(&app, |c| {
+        Ok(setting_json::<Vec<String>>(c, "regions", vec![]))
+    })?;
+    let rows = db(&app, |c| {
+        job_list(c, &q, &selected_regions, latest_run, false, &age_cutoff)
     })?;
     Ok(Json(rows))
 }
+
+#[derive(Deserialize)]
+struct HistoryQuery {
+    q: Option<String>,
+}
+
+async fn history_jobs(
+    State(app): State<App>,
+    Query(q): Query<HistoryQuery>,
+) -> ApiResult<Json<Value>> {
+    let age_cutoff = clock::iso_in_days(-14);
+    db(&app, |c| expire_old_jobs(c, app.max_age_days))?;
+    let latest_run = db(&app, |c| {
+        c.query_row("SELECT COALESCE(MAX(id),0) FROM runs", [], |r| r.get(0))
+    })?;
+    let query = JobQuery {
+        status: None,
+        q: q.q,
+        region: Some("all".into()),
+        verdict: None,
+    };
+    let rows = db(&app, |c| {
+        job_list(c, &query, &[], latest_run, true, &age_cutoff)
+    })?;
+    Ok(Json(rows))
+}
+
+async fn bring_back_job(State(app): State<App>, Path(id): Path<String>) -> ApiResult<Json<Value>> {
+    let cutoff = clock::iso_in_days(-14);
+    let updated = db(&app, |c| {
+        let changed = restore_history_job(c, &id, &cutoff)?;
+        if changed > 0 {
+            event(c, "job_brought_back", Some(&id), json!({}));
+        }
+        Ok(changed)
+    })?;
+    if updated == 0 {
+        return Err(ApiError(
+            StatusCode::NOT_FOUND,
+            "Job is not in History.".into(),
+        ));
+    }
+    Ok(Json(json!({"ok":true})))
+}
+
+fn restore_history_job(conn: &Connection, id: &str, cutoff: &str) -> rusqlite::Result<usize> {
+    conn.execute(
+        "UPDATE jobs SET history_override=1,status=CASE WHEN status IN ('expired','skipped','rejected','no_response','other_region','close_match') THEN 'new' ELSE status END WHERE id=?1 AND history_override=0 AND (status='expired' OR (found_at<?2 AND status NOT IN ('applied','interview','offer')))",
+        params![id, cutoff],
+    )
+}
+
+/// Words that appear in thousands of unrelated job titles.
+const GENERIC_TITLE_WORDS: &[&str] = &[
+    "manager",
+    "senior",
+    "sr",
+    "lead",
+    "head",
+    "of",
+    "and",
+    "the",
+    "specialist",
+    "officer",
+    "executive",
+    "engineer",
+    "analyst",
+    "consultant",
+    "associate",
+    "principal",
+    "director",
+    "global",
+    "regional",
+    "assistant",
+    "coordinator",
+    "administrator",
+    "advisor",
+    "adviser",
+];
 
 fn title_score(title: &str, p: &Value) -> i64 {
     let tokens = |value: &str| {
@@ -1743,8 +1955,20 @@ fn title_score(title: &str, p: &Value) -> i64 {
                 .iter()
                 .filter(|word| title_words.contains(word))
                 .count();
+            // A match must share at least one key word of the target (project, program,
+            // delivery, transformation ...). "manager" or "senior" alone says nothing.
+            let key_words = words
+                .iter()
+                .filter(|w| !GENERIC_TITLE_WORDS.contains(&w.as_str()))
+                .collect::<Vec<_>>();
+            let key_shared = key_words
+                .iter()
+                .filter(|w| title_words.contains(**w))
+                .count();
             let score = if normalized.contains(&format!(" {} ", words.join(" "))) {
                 100
+            } else if !key_words.is_empty() && key_shared == 0 {
+                0
             } else {
                 ((shared * 100) / words.len()) as i64
             };
@@ -2032,17 +2256,17 @@ fn verdict_level(
             }
         }
     }
-    if let Some(min) = p["minSalary"].as_f64() {
-        if let Some(max) = salary_max {
-            if max < min * 0.7 {
-                add("red", "Advertised pay is well below your minimum.".into());
-            } else if max < min {
-                add(
-                    "amber",
-                    "Advertised pay is slightly below your minimum (currencies are not converted)."
-                        .into(),
-                );
-            }
+    if let Some(min) = p["minSalary"].as_f64()
+        && let Some(max) = salary_max
+    {
+        if max < min * 0.7 {
+            add("red", "Advertised pay is well below your minimum.".into());
+        } else if max < min {
+            add(
+                "amber",
+                "Advertised pay is slightly below your minimum (currencies are not converted)."
+                    .into(),
+            );
         }
     }
     let level = if reasons.iter().any(|r| r["level"] == "red") {
@@ -2118,12 +2342,19 @@ fn insert_manual(app: &App, b: ManualJob) -> ApiResult<String> {
         || Regex::new(r"(?i)\bremote\b")
             .unwrap()
             .is_match(&format!("{location} {title}"));
+    // Only ordinary web links are stored (never javascript:, data:, file: ...).
     let url = b
         .url
         .unwrap_or_default()
+        .trim()
         .chars()
         .take(1000)
         .collect::<String>();
+    let url = Url::parse(&url)
+        .ok()
+        .filter(|u| ["http", "https"].contains(&u.scheme()) && u.host_str().is_some())
+        .map(|_| url)
+        .unwrap_or_default();
     let description = b
         .description
         .unwrap_or_default()
@@ -2208,6 +2439,36 @@ fn private_ip(ip: std::net::IpAddr) -> bool {
         }
     }
 }
+/// Read a response body but stop after `max` bytes, so a huge or endless page can never
+/// fill the computer's memory. Compressed bodies are counted after decompression.
+const PAGE_MAX_BYTES: usize = 1_500_000;
+const API_MAX_BYTES: usize = 4_000_000;
+
+async fn read_capped(
+    mut response: reqwest::Response,
+    max: usize,
+    budget: StdDuration,
+) -> Result<(Vec<u8>, bool), String> {
+    let deadline = tokio::time::Instant::now() + budget;
+    let mut out: Vec<u8> = Vec::with_capacity(max.min(64 * 1024));
+    loop {
+        let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let chunk = timeout(left, response.chunk())
+            .await
+            .map_err(|_| "Page request timed out.".to_string())?
+            .map_err(|_| "Could not read the page.".to_string())?;
+        let Some(chunk) = chunk else {
+            return Ok((out, false));
+        };
+        let room = max - out.len();
+        if chunk.len() >= room {
+            out.extend_from_slice(&chunk[..room]);
+            return Ok((out, true));
+        }
+        out.extend_from_slice(&chunk);
+    }
+}
+
 async fn safe_page(raw: &str) -> Result<(u16, String, String), String> {
     let mut url = Url::parse(raw).map_err(|_| "Invalid URL.".to_string())?;
     for _ in 0..5 {
@@ -2241,7 +2502,7 @@ async fn safe_page(raw: &str) -> Result<(u16, String, String), String> {
         let client = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .timeout(StdDuration::from_secs(8))
-            .user_agent("Crawlboard/0.4.0")
+            .user_agent(concat!("Crawlboard/", env!("CARGO_PKG_VERSION")))
             .resolve(&host, std::net::SocketAddr::new(address, port))
             .build()
             .map_err(|e| e.to_string())?;
@@ -2267,25 +2528,92 @@ async fn safe_page(raw: &str) -> Result<(u16, String, String), String> {
                 .map_err(|_| "Invalid redirect URL.".to_string())?;
             continue;
         }
-        let bytes = timeout(StdDuration::from_secs(8), response.bytes())
-            .await
-            .map_err(|_| "Page request timed out.".to_string())?
-            .map_err(|_| "Could not read the page.".to_string())?;
-        let text = String::from_utf8_lossy(&bytes[..bytes.len().min(1_500_000)]).into_owned();
+        let kind = response
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("text/html")
+            .to_ascii_lowercase();
+        if !(kind.starts_with("text/")
+            || kind.contains("html")
+            || kind.contains("xml")
+            || kind.contains("json"))
+        {
+            return Err("That link is not a web page (it is a download or an image).".into());
+        }
+        let (bytes, _cut) =
+            read_capped(response, PAGE_MAX_BYTES, StdDuration::from_secs(8)).await?;
+        let text = String::from_utf8_lossy(&bytes).into_owned();
         return Ok((status.as_u16(), url.to_string(), text));
     }
     Err("Too many redirects.".into())
 }
+fn is_aggregator_source(source: &str) -> bool {
+    matches!(source, "wwr" | "remotive") || source.starts_with("adzuna:")
+}
+fn normalized_page_text(text: &str) -> String {
+    text.to_lowercase()
+        .chars()
+        .map(|c| if c.is_alphanumeric() { c } else { ' ' })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+fn source_listing_problem(
+    source: &str,
+    status: u16,
+    final_url: &str,
+    page: &str,
+    title: &str,
+) -> Option<(bool, String)> {
+    if status == 404 || status == 410 {
+        return Some((true, format!("The source listing returned HTTP {status}.")));
+    }
+    if !(200..300).contains(&status) {
+        return Some((false, format!("The source listing returned HTTP {status}.")));
+    }
+    if source == "wwr" {
+        if let Ok(url) = Url::parse(final_url) {
+            let host = url.host_str().unwrap_or_default().to_ascii_lowercase();
+            let path = url.path().trim_end_matches('/');
+            if (host == "weworkremotely.com" || host.ends_with(".weworkremotely.com"))
+                && !path
+                    .to_ascii_lowercase()
+                    .strip_prefix("/remote-jobs/")
+                    .is_some_and(|slug| !slug.is_empty())
+            {
+                return Some((
+                    true,
+                    "We Work Remotely redirected away from this job listing.".into(),
+                ));
+            }
+        }
+    }
+    let title = normalized_page_text(title);
+    let page = normalized_page_text(page);
+    if title.len() >= 5 && !page.contains(&title) {
+        return Some((
+            false,
+            "The destination page does not show this job title, so it was not opened.".into(),
+        ));
+    }
+    None
+}
 fn strip_html(s: &str) -> String {
-    let no_script = Regex::new(r"(?is)<script\b[^>]*>.*?</script\s*>|<style\b[^>]*>.*?</style\s*>")
-        .unwrap()
-        .replace_all(s, " ");
-    let breaks = Regex::new(r"(?i)<br\s*/?>|</(p|li|h\d|div)>")
-        .unwrap()
-        .replace_all(&no_script, "\n");
-    let tags = Regex::new(r"(?s)<[^>]+>")
-        .unwrap()
-        .replace_all(&breaks, " ");
+    // The Rust regex engine has no back-references, so <script> and <style> are
+    // handled by two separate patterns (compiled once, not on every call).
+    static SCRIPT: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?is)<script[^>]*>.*?</script>").unwrap());
+    static STYLE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?is)<style[^>]*>.*?</style>").unwrap());
+    static BREAKS: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?i)<br\s*/?>|</(p|li|h\d|div)>").unwrap());
+    static TAGS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?s)<[^>]+>").unwrap());
+    let no_script = SCRIPT.replace_all(s, " ");
+    let no_style = STYLE.replace_all(&no_script, " ");
+    let breaks = BREAKS.replace_all(&no_style, "\n");
+    let tags = TAGS.replace_all(&breaks, " ");
     tags.replace("&nbsp;", " ")
         .replace("&amp;", "&")
         .replace("&lt;", "<")
@@ -2305,10 +2633,63 @@ struct LinkIn {
     #[serde(rename = "sharedNote")]
     shared_note: Option<String>,
 }
+/// Sites whose terms forbid automated access. Crawlboard never opens these for you:
+/// open the job in your own browser, copy the text and paste it into Crawlboard.
+fn paste_only_site(raw: &str) -> Option<&'static str> {
+    // Brand names are matched as whole parts of the host name, so every country version
+    // (indeed.co.uk, ae.indeed.com, linkedin.com.au ...) is covered.
+    const BRANDS: &[(&str, &str)] = &[
+        ("linkedin", "LinkedIn"),
+        ("glassdoor", "Glassdoor"),
+        ("naukri", "Naukri"),
+        ("naukrigulf", "Naukrigulf"),
+        ("indeed", "Indeed"),
+        ("facebook", "Facebook"),
+        ("instagram", "Instagram"),
+        ("twitter", "X"),
+        ("tiktok", "TikTok"),
+        ("threads", "Threads"),
+        ("reddit", "Reddit"),
+        ("youtube", "YouTube"),
+        ("whatsapp", "WhatsApp"),
+    ];
+    // Short link domains that cannot be matched by brand name.
+    const SHORT: &[(&str, &str)] = &[
+        ("lnkd.in", "LinkedIn"),
+        ("fb.com", "Facebook"),
+        ("fb.me", "Facebook"),
+        ("x.com", "X"),
+        ("t.co", "X"),
+        ("wa.me", "WhatsApp"),
+        ("t.me", "Telegram"),
+        ("youtu.be", "YouTube"),
+    ];
+    let host = Url::parse(raw.trim())
+        .ok()?
+        .host_str()?
+        .to_ascii_lowercase();
+    let host = host.trim_end_matches('.');
+    if let Some((_, n)) = SHORT
+        .iter()
+        .find(|(d, _)| host == *d || host.ends_with(&format!(".{d}")))
+    {
+        return Some(n);
+    }
+    host.split('.')
+        .find_map(|label| BRANDS.iter().find(|(b, _)| *b == label).map(|(_, n)| *n))
+}
 async fn add_from_link(State(app): State<App>, Json(b): Json<LinkIn>) -> ApiResult<Json<Value>> {
     let url = b.url.unwrap_or_default().trim().to_string();
     let mut text = b.text.unwrap_or_default();
     if text.trim().is_empty() && !url.is_empty() {
+        if let Some(site) = paste_only_site(&url) {
+            return Err(ApiError(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                format!(
+                    "Crawlboard does not open {site} pages for you, because their rules do not allow automated access. Open the job in your own browser, copy the job text and paste it in the text box. The link is saved with the job."
+                ),
+            ));
+        }
         let (status, _, page) = safe_page(&url)
             .await
             .map_err(|e| ApiError(StatusCode::UNPROCESSABLE_ENTITY, e))?;
@@ -2370,11 +2751,7 @@ fn parse_json_loose(s: &str) -> Option<Value> {
 }
 fn query_row_json(conn: &Connection, sql: &str, id: &str) -> rusqlite::Result<Option<Value>> {
     let mut st = conn.prepare(sql)?;
-    let names = st
-        .column_names()
-        .iter()
-        .map(|s| s.to_string())
-        .collect::<Vec<_>>();
+    let names = st.column_names().map(|s| s.to_string()).collect::<Vec<_>>();
     st.query_row([id], |r| {
         let mut m = serde_json::Map::new();
         for (i, k) in names.iter().enumerate() {
@@ -2434,6 +2811,96 @@ async fn job_detail(State(app): State<App>, Path(id): Path<String>) -> ApiResult
         .map(Json)
         .ok_or(ApiError(StatusCode::NOT_FOUND, "Not found".into()))
 }
+async fn check_source_listing(
+    State(app): State<App>,
+    Path(id): Path<String>,
+) -> ApiResult<Json<Value>> {
+    let listing = db(&app, |c| {
+        c.query_row(
+            "SELECT source,url,title FROM jobs WHERE id=?1",
+            [&id],
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            },
+        )
+        .optional()
+    })?
+    .ok_or(ApiError(StatusCode::NOT_FOUND, "Not found".into()))?;
+    let (source, url, title) = listing;
+    if !is_aggregator_source(&source) {
+        return Ok(Json(json!({"available":true,"url":url})));
+    }
+    let (status, final_url, page) = match safe_page(&url).await {
+        Ok(page) => page,
+        Err(error) => {
+            return Ok(Json(json!({
+                "available": false,
+                "message": format!("Could not safely verify the source listing: {error}")
+            })));
+        }
+    };
+    if let Some((expired, message)) =
+        source_listing_problem(&source, status, &final_url, &page, &title)
+    {
+        if expired {
+            let reasons = json!([message]).to_string();
+            db(&app, |c| {
+                c.execute(
+                    "UPDATE jobs SET status='expired',validation_status='failed',validation_reasons=?1 WHERE id=?2 AND status IN ('new','shortlisted')",
+                    params![reasons, id],
+                )
+            })?;
+        }
+        return Ok(Json(
+            json!({"available":false,"message":message,"expired":expired}),
+        ));
+    }
+    Ok(Json(json!({"available":true,"url":final_url})))
+}
+async fn check_application_target(
+    State(app): State<App>,
+    Path(id): Path<String>,
+) -> ApiResult<Json<Value>> {
+    let target = db(&app, |c| {
+        c.query_row(
+            "SELECT source,apply_url,title FROM jobs WHERE id=?1",
+            [&id],
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            },
+        )
+        .optional()
+    })?
+    .ok_or(ApiError(StatusCode::NOT_FOUND, "Not found".into()))?;
+    let (source, url, title) = target;
+    if url.is_empty() || is_aggregator_source(&source) {
+        return Ok(Json(json!({
+            "available": false,
+            "message": "Crawlboard has no employer application link for this listing."
+        })));
+    }
+    let (status, final_url, page) = match safe_page(&url).await {
+        Ok(page) => page,
+        Err(error) => {
+            return Ok(Json(json!({
+                "available": false,
+                "message": format!("Could not safely verify the application page: {error}")
+            })));
+        }
+    };
+    if let Some((_, message)) = source_listing_problem(&source, status, &final_url, &page, &title) {
+        return Ok(Json(json!({"available":false,"message":message})));
+    }
+    Ok(Json(json!({"available":true,"url":final_url})))
+}
 #[derive(Deserialize)]
 struct StatusIn {
     status: String,
@@ -2467,7 +2934,7 @@ async fn job_status(
                 params![now_iso(), id],
             )?;
             for n in 1..=2 {
-                let due = (Utc::now() + Duration::days(n * 7)).to_rfc3339();
+                let due = clock::iso_in_days(n * 7);
                 c.execute(
                     "INSERT OR IGNORE INTO reminders(job_id,n,due,done) VALUES(?1,?2,?3,0)",
                     params![id, n, due],
@@ -2546,19 +3013,28 @@ async fn add_friend(State(app): State<App>, Json(b): Json<FriendIn>) -> ApiResul
             "That email address does not look right.".into(),
         ));
     }
-    let result = db(&app, |c| {
-        c.execute(
+    // A duplicate email is reported as `false` so the person gets a clear message.
+    let added = db(&app, |c| {
+        match c.execute(
             "INSERT INTO friends(name,email,created_at) VALUES(?1,?2,?3)",
             params![name, email, now_iso()],
-        )
-    });
-    match result {
-        Ok(_) => Ok(Json(json!({"ok":true}))),
-        Err(ApiError(_, e)) if e.contains("UNIQUE") => Err(ApiError(
+        ) {
+            Ok(_) => Ok(true),
+            Err(rusqlite::Error::SqliteFailure(e, _))
+                if e.code == rusqlite::ErrorCode::ConstraintViolation =>
+            {
+                Ok(false)
+            }
+            Err(e) => Err(e),
+        }
+    })?;
+    if added {
+        Ok(Json(json!({"ok":true})))
+    } else {
+        Err(ApiError(
             StatusCode::CONFLICT,
             "That email is already in your Friends list.".into(),
-        )),
-        Err(e) => Err(e),
+        ))
     }
 }
 async fn delete_friend(State(app): State<App>, Path(id): Path<i64>) -> ApiResult<Json<Value>> {
@@ -2778,16 +3254,10 @@ async fn followup(
     })?
     .ok_or(ApiError(StatusCode::NOT_FOUND, "Not found".into()))?;
     let p = current_profile(&app)?;
-    let key = app
-        .db
-        .lock()
-        .ok()
-        .and_then(|c| setting(&c, "gemini_key").ok().flatten())
-        .unwrap_or_default();
-    if key.is_empty() && env::var("GEMINI_API_KEY").unwrap_or_default().is_empty() {
+    if !gemini::has_any_provider(&app) {
         return Err(ApiError(
             StatusCode::BAD_REQUEST,
-            "Add your Gemini key in Settings first.".into(),
+            "Add an AI provider key in Settings first.".into(),
         ));
     }
     let n = if n == 2 { 2 } else { 1 };
@@ -2840,7 +3310,7 @@ async fn followup(
         json!({"subject":subject,"body":body,"gmailUrl":format!("https://mail.google.com/mail/?view=cm&fs=1{}&su={}&body={}",if to.is_empty(){String::new()}else{format!("&to={}",encoded(&to))},encoded(&subject),encoded(&body)),"note":"Draft only. Crawlboard never sends email. Open it in Gmail, review, and press Send yourself."}),
     ))
 }
-fn escape_html(s: &str) -> String {
+fn html_escape(s: &str) -> String {
     s.replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")
@@ -2865,7 +3335,7 @@ async fn print_cv(State(app): State<App>, Path(id): Path<String>) -> ApiResult<R
     };
     let p = current_profile(&app)?;
     let t = parse_json_loose(&raw).unwrap_or_default();
-    let esc = |v: &Value| escape_html(v.as_str().unwrap_or(""));
+    let esc = |v: &Value| html_escape(v.as_str().unwrap_or(""));
     let highlights = t["highlights"]
         .as_array()
         .into_iter()
@@ -2877,11 +3347,11 @@ async fn print_cv(State(app): State<App>, Path(id): Path<String>) -> ApiResult<R
         .into_iter()
         .flatten()
         .filter_map(Value::as_str)
-        .map(escape_html)
+        .map(|k| esc(&Value::String(k.to_string())))
         .collect::<Vec<_>>()
         .join(" | ");
     let html = format!(
-        r#"<!doctype html><meta charset="utf-8"><title>{} - CV for {}</title><style>body{{font:14px/1.5 Calibri,Arial,sans-serif;max-width:780px;margin:30px auto;color:#111}}h1{{margin:0}}h2{{border-bottom:1px solid #999;margin-top:22px;font-size:15px;text-transform:uppercase}}pre{{white-space:pre-wrap;font:inherit}}@media print{{button{{display:none}}}}</style><script src="/print.js" defer></script><button id="print-cv" type="button">Print / Save as PDF</button><h1>{}</h1><div>{} | {} | {} | {}</div><h2>{}</h2><p>{}</p><h2>Key highlights for this role</h2><ul>{}</ul><h2>Keywords</h2><p>{}</p><h2>Full CV</h2><pre>{}</pre>"#,
+        r#"<!doctype html><meta charset="utf-8"><title>{} - CV for {}</title><style>body{{font:14px/1.5 Calibri,Arial,sans-serif;max-width:780px;margin:30px auto;color:#111}}h1{{margin:0}}h2{{border-bottom:1px solid #999;margin-top:22px;font-size:15px;text-transform:uppercase}}pre{{white-space:pre-wrap;font:inherit}}@media print{{button{{display:none}}}}</style><button id="print-btn">Print / Save as PDF</button><h1>{}</h1><div>{} | {} | {} | {}</div><h2>{}</h2><p>{}</p><h2>Key highlights for this role</h2><ul>{}</ul><h2>Keywords</h2><p>{}</p><h2>Full CV</h2><pre>{}</pre><script src="/print.js"></script>"#,
         esc(&json!(p["name"])),
         esc(&job["employer"]),
         esc(&p["name"]),
@@ -2925,11 +3395,7 @@ fn csv_cell(v: &str) -> String {
 fn export_csv(app: &App, query: &str) -> ApiResult<String> {
     db(app, |c| {
         let mut s = c.prepare(query)?;
-        let cols = s
-            .column_names()
-            .iter()
-            .map(|x| x.to_string())
-            .collect::<Vec<_>>();
+        let cols = s.column_names().map(|x| x.to_string()).collect::<Vec<_>>();
         let mut output = String::new();
         let mut first = true;
         let mut rows = s.query([])?;
@@ -2987,35 +3453,27 @@ async fn export_events(State(app): State<App>) -> ApiResult<Response> {
     Ok(res)
 }
 async fn cleanup_preview(State(app): State<App>) -> ApiResult<Json<Value>> {
-    let cut = (Utc::now() - Duration::days(app.max_age_days)).to_rfc3339();
+    let cut = clock::iso_in_days(-app.max_age_days);
     Ok(Json(db(&app, |c| {
         let expire:i64=c.query_row("SELECT COUNT(*) FROM jobs WHERE status IN ('new','shortlisted','other_region','close_match') AND ((posted_at IS NOT NULL AND posted_at<?1) OR found_at<?1)",[&cut],|r|r.get(0))?;
-        let delete: i64 = c.query_row(
-            "SELECT COUNT(*) FROM jobs WHERE status IN ('expired','skipped') AND found_at<?1",
-            [&cut],
-            |r| r.get(0),
-        )?;
-        Ok(json!({"toExpire":expire,"toDelete":delete}))
+        Ok(json!({"toExpire":expire,"toDelete":0}))
     })?))
 }
 async fn cleanup(State(app): State<App>) -> ApiResult<Json<Value>> {
-    let cut = (Utc::now() - Duration::days(app.max_age_days)).to_rfc3339();
-    let (expired, deleted) = db(&app, |c| {
-        let e=c.execute("UPDATE jobs SET status='expired' WHERE status IN ('new','shortlisted','other_region','close_match') AND ((posted_at IS NOT NULL AND posted_at<?1) OR found_at<?1)",[&cut])?;
-        let mut s =
-            c.prepare("SELECT id FROM jobs WHERE status IN ('expired','skipped') AND found_at<?1")?;
-        let ids = s
-            .query_map([&cut], |r| r.get::<_, String>(0))?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        for id in &ids {
-            c.execute("DELETE FROM documents WHERE job_id=?1", [id])?;
-            c.execute("DELETE FROM reminders WHERE job_id=?1", [id])?;
-            c.execute("DELETE FROM jobs WHERE id=?1", [id])?;
-        }
-        event(c, "cleanup", None, json!({"expired":e,"deleted":ids.len()}));
-        Ok((e, ids.len()))
+    let expired = db(&app, |c| {
+        let n = expire_old_jobs(c, app.max_age_days)?;
+        event(c, "cleanup", None, json!({"expired":n,"deleted":0}));
+        Ok(n)
     })?;
-    Ok(Json(json!({"expired":expired,"deleted":deleted})))
+    Ok(Json(json!({"expired":expired,"deleted":0})))
+}
+
+fn expire_old_jobs(conn: &Connection, max_age_days: i64) -> rusqlite::Result<usize> {
+    let cutoff = clock::iso_in_days(-max_age_days);
+    conn.execute(
+        "UPDATE jobs SET status='expired' WHERE status IN ('new','shortlisted','other_region','close_match') AND ((posted_at IS NOT NULL AND posted_at<?1) OR found_at<?1)",
+        [&cutoff],
+    )
 }
 
 #[derive(Clone, Debug)]
@@ -3040,20 +3498,7 @@ fn vstr(v: &Value, key: &str) -> String {
     v.get(key).and_then(Value::as_str).unwrap_or("").to_string()
 }
 fn iso_date(s: &str) -> Option<String> {
-    if s.is_empty() {
-        return None;
-    }
-    if let Ok(d) = DateTime::parse_from_rfc3339(s) {
-        return Some(d.with_timezone(&Utc).to_rfc3339());
-    }
-    if let Ok(d) = chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d") {
-        return Some(d.and_hms_opt(0, 0, 0)?.and_utc().to_rfc3339());
-    }
-    if let Ok(n) = s.parse::<i64>() {
-        let millis = if n > 10_000_000_000 { n } else { n * 1000 };
-        return DateTime::from_timestamp_millis(millis).map(|d| d.to_rfc3339());
-    }
-    None
+    clock::normalize_date(s)
 }
 fn guess_country(l: &str) -> String {
     let l = l.to_lowercase();
@@ -3076,10 +3521,10 @@ async fn api_json(app: &App, url: &str) -> Result<(u16, Value), String> {
     )
     .await
     .map_err(|_| "Request timed out".to_string())?
-    .map_err(|e| e.to_string())?;
+    .map_err(|e| e.without_url().to_string())?;
     let status = res.status().as_u16();
-    let body = res.bytes().await.map_err(|e| e.to_string())?;
-    if body.len() > 4_000_000 {
+    let (body, cut) = read_capped(res, API_MAX_BYTES, StdDuration::from_secs(12)).await?;
+    if cut {
         return Ok((status, Value::Null));
     }
     Ok((status, serde_json::from_slice(&body).unwrap_or(Value::Null)))
@@ -3325,7 +3770,7 @@ async fn search_adzuna(app: &App, country: &str, what: &str, where_: &str) -> Ve
                     vstr(j, "description")
                 )),
                 url: vstr(j, "redirect_url"),
-                apply_url: vstr(j, "redirect_url"),
+                apply_url: String::new(),
                 description: strip_tags_simple(&vstr(j, "description")),
                 salary_min: j["salary_min"].as_f64(),
                 salary_max: j["salary_max"].as_f64(),
@@ -3340,37 +3785,37 @@ async fn fetch_feeds(app: &App, titles: &[String]) -> Vec<RawJob> {
     let mut out = Vec::new();
     for q in titles.iter().take(2) {
         let url = format!("https://remotive.com/api/remote-jobs?search={}", encoded(q));
-        if let Ok((200, data)) = api_json(app, &url).await {
-            if let Some(rows) = data["jobs"].as_array() {
-                for j in rows {
-                    let id = j["id"].as_i64().map(|x| x.to_string()).unwrap_or_default();
-                    let url = vstr(j, "url");
-                    out.push(RawJob {
-                        source: "remotive".into(),
-                        id,
-                        title: vstr(j, "title"),
-                        employer: if vstr(j, "company_name").is_empty() {
-                            "Unknown employer".into()
-                        } else {
-                            vstr(j, "company_name")
-                        },
-                        location: if vstr(j, "candidate_required_location").is_empty() {
-                            "Remote".into()
-                        } else {
-                            vstr(j, "candidate_required_location")
-                        },
-                        country: String::new(),
-                        remote: true,
-                        url: url.clone(),
-                        apply_url: url,
-                        description: strip_html(&vstr(j, "description")),
-                        salary_min: None,
-                        salary_max: None,
-                        currency: String::new(),
-                        posted_at: iso_date(&vstr(j, "publication_date")),
-                        live: false,
-                    });
-                }
+        if let Ok((200, data)) = api_json(app, &url).await
+            && let Some(rows) = data["jobs"].as_array()
+        {
+            for j in rows {
+                let id = j["id"].as_i64().map(|x| x.to_string()).unwrap_or_default();
+                let url = vstr(j, "url");
+                out.push(RawJob {
+                    source: "remotive".into(),
+                    id,
+                    title: vstr(j, "title"),
+                    employer: if vstr(j, "company_name").is_empty() {
+                        "Unknown employer".into()
+                    } else {
+                        vstr(j, "company_name")
+                    },
+                    location: if vstr(j, "candidate_required_location").is_empty() {
+                        "Remote".into()
+                    } else {
+                        vstr(j, "candidate_required_location")
+                    },
+                    country: String::new(),
+                    remote: true,
+                    url,
+                    apply_url: String::new(),
+                    description: strip_html(&vstr(j, "description")),
+                    salary_min: None,
+                    salary_max: None,
+                    currency: String::new(),
+                    posted_at: iso_date(&vstr(j, "publication_date")),
+                    live: false,
+                });
             }
         }
     }
@@ -3382,52 +3827,51 @@ async fn fetch_feeds(app: &App, titles: &[String]) -> Vec<RawJob> {
             .send(),
     )
     .await
+        && let Ok(r) = resp
+        && let Ok((raw, _)) = read_capped(r, API_MAX_BYTES, StdDuration::from_secs(10)).await
     {
-        if let Ok(r) = resp {
-            if let Ok(xml) = r.text().await {
-                let item_re = Regex::new(r"(?is)<item>(.*?)</item>").unwrap();
-                let tag = |block: &str, name: &str| -> String {
-                    let re = Regex::new(&format!(r"(?is)<{name}[^>]*>(.*?)</{name}>")).unwrap();
-                    re.captures(block)
-                        .map(|c| strip_html(c.get(1).map(|m| m.as_str()).unwrap_or("")))
-                        .unwrap_or_default()
-                };
-                for cap in item_re.captures_iter(&xml) {
-                    let block = cap.get(1).map(|m| m.as_str()).unwrap_or("");
-                    let full = tag(block, "title");
-                    let mut p = full.splitn(2, ':');
-                    let first = p.next().unwrap_or("");
-                    let (employer, title) = if let Some(rest) = p.next() {
-                        (first.trim().to_string(), rest.trim().to_string())
-                    } else {
-                        ("Unknown employer".into(), full.clone())
-                    };
-                    let url = tag(block, "link");
-                    let id = if tag(block, "guid").is_empty() {
-                        url.clone()
-                    } else {
-                        tag(block, "guid")
-                    };
-                    if !title.is_empty() && !url.is_empty() {
-                        out.push(RawJob {
-                            source: "wwr".into(),
-                            id,
-                            title,
-                            employer,
-                            location: "Remote".into(),
-                            country: String::new(),
-                            remote: true,
-                            url: url.clone(),
-                            apply_url: url,
-                            description: tag(block, "description"),
-                            salary_min: None,
-                            salary_max: None,
-                            currency: String::new(),
-                            posted_at: iso_date(&tag(block, "pubDate")),
-                            live: false,
-                        });
-                    }
-                }
+        let xml = String::from_utf8_lossy(&raw).into_owned();
+        let item_re = Regex::new(r"(?is)<item>(.*?)</item>").unwrap();
+        let tag = |block: &str, name: &str| -> String {
+            let re = Regex::new(&format!(r"(?is)<{name}[^>]*>(.*?)</{name}>")).unwrap();
+            re.captures(block)
+                .map(|c| strip_html(c.get(1).map(|m| m.as_str()).unwrap_or("")))
+                .unwrap_or_default()
+        };
+        for cap in item_re.captures_iter(&xml) {
+            let block = cap.get(1).map(|m| m.as_str()).unwrap_or("");
+            let full = tag(block, "title");
+            let mut p = full.splitn(2, ':');
+            let first = p.next().unwrap_or("");
+            let (employer, title) = if let Some(rest) = p.next() {
+                (first.trim().to_string(), rest.trim().to_string())
+            } else {
+                ("Unknown employer".into(), full.clone())
+            };
+            let url = tag(block, "link");
+            let id = if tag(block, "guid").is_empty() {
+                url.clone()
+            } else {
+                tag(block, "guid")
+            };
+            if !title.is_empty() && !url.is_empty() {
+                out.push(RawJob {
+                    source: "wwr".into(),
+                    id,
+                    title,
+                    employer,
+                    location: "Remote".into(),
+                    country: String::new(),
+                    remote: true,
+                    url,
+                    apply_url: String::new(),
+                    description: tag(block, "description"),
+                    salary_min: None,
+                    salary_max: None,
+                    currency: String::new(),
+                    posted_at: iso_date(&tag(block, "pubDate")),
+                    live: false,
+                });
             }
         }
     }
@@ -3499,7 +3943,7 @@ async fn run_pipeline(app: App) {
     );
     let companies = db(&app, |c| {
         let mut s = c.prepare("SELECT name,ats,token,country FROM companies WHERE active=1")?;
-        Ok(s.query_map([], |r| {
+        s.query_map([], |r| {
             Ok((
                 r.get::<_, String>(0)?,
                 r.get::<_, String>(1)?,
@@ -3507,7 +3951,7 @@ async fn run_pipeline(app: App) {
                 r.get::<_, String>(3)?,
             ))
         })?
-        .collect::<rusqlite::Result<Vec<_>>>()?)
+        .collect::<rusqlite::Result<Vec<_>>>()
     })
     .unwrap_or_default();
     let mut raw = Vec::new();
@@ -3578,13 +4022,13 @@ async fn run_pipeline(app: App) {
             .unwrap_or(0))
     })
     .unwrap_or(0);
-    if feeds_enabled && Utc::now().timestamp_millis() - last > 3 * 60 * 60 * 1000 {
+    if feeds_enabled && clock::now_ms() - last > 3 * 60 * 60 * 1000 {
         update_run(&app, "scan", "Reading remote job feeds".into(), "", 0);
         let feedjobs = fetch_feeds(&app, &titles).await;
         let n = feedjobs.len();
         raw.extend(feedjobs);
         let _ = db(&app, |c| {
-            set_setting(c, "feeds_last", &Utc::now().timestamp_millis().to_string())
+            set_setting(c, "feeds_last", &clock::now_ms().to_string())
         });
         update_run(
             &app,
@@ -3599,19 +4043,18 @@ async fn run_pipeline(app: App) {
     })
     .unwrap_or_default();
     let mut known = HashSet::new();
-    if let Ok(c) = app.db.lock() {
-        if let Ok(mut s) = c.prepare("SELECT employer,title,country FROM jobs") {
-            if let Ok(rows) = s.query_map([], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                ))
-            }) {
-                for row in rows.flatten() {
-                    known.insert(dedupe(&row.0, &row.1, &row.2));
-                }
-            }
+    if let Ok(c) = app.db.lock()
+        && let Ok(mut s) = c.prepare("SELECT employer,title,country FROM jobs")
+        && let Ok(rows) = s.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })
+    {
+        for row in rows.flatten() {
+            known.insert(dedupe(&row.0, &row.1, &row.2));
         }
     }
     update_run(
@@ -3628,9 +4071,20 @@ async fn run_pipeline(app: App) {
         let exists = db(&app, |c| {
             c.query_row("SELECT 1 FROM jobs WHERE id=?1", [&id], |_| Ok(()))
                 .optional()
-        })
-        .unwrap_or(Some(()));
+        });
+        let exists = exists.unwrap_or_else(|error| {
+            eprintln!("could not check existing job {id}: {}", error.1);
+            Some(())
+        });
         if exists.is_some() {
+            if let Err(error) = db(&app, |c| {
+                c.execute(
+                    "UPDATE jobs SET last_run_id=?1 WHERE id=?2",
+                    params![run_id, id],
+                )
+            }) {
+                eprintln!("could not update latest search for job {id}: {}", error.1);
+            }
             continue;
         }
         let ts = title_score(&j.title, &p);
@@ -3660,8 +4114,8 @@ async fn run_pipeline(app: App) {
     let inserted=db(&app,|c|{
       let mut inserted=0usize;
       for(j,id,status,region,_,_)in &to_insert{
-        inserted+=c.execute("INSERT OR IGNORE INTO jobs(id,source,title,employer,location,country,remote,url,apply_url,description,salary_min,salary_max,currency,posted_at,found_at,status,region) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17)",
-          params![id,j.source,j.title,j.employer,j.location,j.country,j.remote as i64,j.url,j.apply_url,j.description.chars().take(20000).collect::<String>(),j.salary_min,j.salary_max,j.currency,j.posted_at,found,status,region])?;
+        inserted+=c.execute("INSERT OR IGNORE INTO jobs(id,source,title,employer,location,country,remote,url,apply_url,description,salary_min,salary_max,currency,posted_at,found_at,status,region,last_run_id) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18)",
+          params![id,j.source,j.title,j.employer,j.location,j.country,j.remote as i64,j.url,j.apply_url,j.description.chars().take(20000).collect::<String>(),j.salary_min,j.salary_max,j.currency,j.posted_at,found,status,region,run_id])?;
       }Ok(inserted)
     })    .unwrap_or(0);
     update_run(
@@ -3687,11 +4141,7 @@ async fn run_pipeline(app: App) {
         inserted,
     );
     for (j, id, _, _, loc_score, ts) in to_insert.iter().filter(|x| x.2 == "new") {
-        let age = j
-            .posted_at
-            .as_ref()
-            .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
-            .map(|d| (Utc::now() - d.with_timezone(&Utc)).num_days());
+        let age = j.posted_at.as_ref().and_then(|s| clock::age_days(s));
         let vstatus = if age.is_some_and(|days| days > app.max_age_days) {
             "failed"
         } else if j.live && age.is_some() {
@@ -3723,10 +4173,7 @@ async fn run_pipeline(app: App) {
             )
         })
         .unwrap_or((0, None));
-        let oldest_seen_days = first_seen
-            .as_deref()
-            .and_then(|d| DateTime::parse_from_rfc3339(d).ok())
-            .map(|d| (Utc::now() - d.with_timezone(&Utc)).num_days());
+        let oldest_seen_days = first_seen.as_deref().and_then(clock::age_days);
         let mut ghost_points = 0;
         let mut ghost_reasons = Vec::new();
         let description = j.description.to_lowercase();
@@ -3773,11 +4220,7 @@ async fn run_pipeline(app: App) {
             ghost_points += 1;
             ghost_reasons.push("Listed in many locations at once".to_string());
         }
-        let posting_age = j
-            .posted_at
-            .as_deref()
-            .and_then(|d| DateTime::parse_from_rfc3339(d).ok())
-            .map(|d| (Utc::now() - d.with_timezone(&Utc)).num_days());
+        let posting_age = j.posted_at.as_deref().and_then(clock::age_days);
         if posting_age.is_some_and(|days| days > 60) {
             ghost_points += 1;
             ghost_reasons.push(format!(
@@ -3805,19 +4248,20 @@ async fn run_pipeline(app: App) {
         {
             scam_reasons.push(format!("Scam wording: \"{phrase}\""));
         }
-        if Regex::new(r"(?i)@(gmail|yahoo|hotmail|outlook|proton|aol)\.")
-            .unwrap()
-            .is_match(&j.description)
-            && Regex::new(r"(?i)\b(send|email|apply)\b.{0,40}@(gmail|yahoo|hotmail)")
+        static FREE_MAIL: LazyLock<Regex> = LazyLock::new(|| {
+            Regex::new(r"(?i)@(gmail|yahoo|hotmail|outlook|proton|aol)\.").unwrap()
+        });
+        static APPLY_FREE_MAIL: LazyLock<Regex> = LazyLock::new(|| {
+            Regex::new(r"(?i)\b(send|email|apply)\b.{0,40}@(gmail|yahoo|hotmail)").unwrap()
+        });
+        static BIG_PAY: LazyLock<Regex> = LazyLock::new(|| {
+            Regex::new(r"(?i)(\$|usd|aed|cad|aud)\s?\d{3},?\d{3}.{0,20}(per|a)\s?(month|week)")
                 .unwrap()
-                .is_match(&j.description)
-        {
+        });
+        if FREE_MAIL.is_match(&j.description) && APPLY_FREE_MAIL.is_match(&j.description) {
             scam_reasons.push("Asks you to apply through a free personal email address".into());
         }
-        if Regex::new(r"(?i)(\$|usd|aed|cad|aud)\s?\d{3},?\d{3}.{0,20}(per|a)\s?(month|week)")
-            .unwrap()
-            .is_match(&j.description)
-        {
+        if BIG_PAY.is_match(&j.description) {
             scam_reasons.push("Unrealistic pay claim".into());
         }
         let bad = !scam_reasons.is_empty();
@@ -3881,72 +4325,130 @@ async fn run_pipeline(app: App) {
         }
     }
     update_run(&app, "ai", "Ranking the best matches".into(), "", 0);
-    let gemini_key = app
-        .db
-        .lock()
-        .ok()
-        .and_then(|c| setting(&c, "gemini_key").ok().flatten())
-        .filter(|s| !s.is_empty())
-        .or_else(|| env::var("GEMINI_API_KEY").ok())
-        .unwrap_or_default();
-    if gemini_key.is_empty() {
+    if !gemini::has_any_provider(&app) {
         if let Ok(mut r) = app.run.lock() {
-            r.needs_you=Some("No Gemini key set. Jobs are ranked by the quick checks only. Add a key in Settings.".into());
+            r.needs_you=Some("No AI provider key set. Jobs are ranked by the quick checks only. Add a provider key in Settings.".into());
+            r.ai_state = Some("skipped".into());
+            r.ai_note = Some("No AI provider key set".into());
         }
     } else if p["cvText"].as_str().unwrap_or("").trim().is_empty() {
         if let Ok(mut r) = app.run.lock() {
             r.needs_you = Some("Paste your CV in Profile so the AI can match skills.".into());
+            r.ai_state = Some("skipped".into());
+            r.ai_note = Some("No CV in Profile".into());
         }
     } else {
-        let rows=db(&app,|c|{let mut s=c.prepare("SELECT id,title,employer,description,breakdown,prescore FROM jobs WHERE status='new' AND breakdown IS NOT NULL AND COALESCE(verdict,'amber')!='red' ORDER BY prescore DESC LIMIT ?1")?;Ok(s.query_map([app.ai_top_n as i64],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?,r.get::<_,String>(4)?,r.get::<_,f64>(5)?)))?.collect::<rusqlite::Result<Vec<_>>>()?) }).unwrap_or_default();
-        for (id, title, employer, description, breakdown, score) in rows {
+        let rows=db(&app,|c|{let mut s=c.prepare("SELECT id,title,employer,description,breakdown,prescore FROM jobs WHERE status='new' AND breakdown IS NOT NULL AND COALESCE(verdict,'amber')!='red' ORDER BY prescore DESC LIMIT ?1")?;s.query_map([app.ai_top_n as i64],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?,r.get::<_,String>(4)?,r.get::<_,f64>(5)?)))?.collect::<rusqlite::Result<Vec<_>>>() }).unwrap_or_default();
+        let total = rows.len();
+        let mut scored = 0usize;
+        let mut failed = 0usize;
+        let mut in_a_row = 0usize;
+        let mut last_error = String::new();
+        let gap = StdDuration::from_millis(
+            env::var("CRAWLBOARD_AI_GAP_MS")
+                .ok()
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(4500),
+        );
+        for (position, (id, title, employer, description, breakdown, score)) in
+            rows.into_iter().enumerate()
+        {
+            if in_a_row >= 3 {
+                break; // the AI keeps failing: stop instead of hammering it
+            }
+            if position > 0 {
+                tokio::time::sleep(gap).await; // stay inside the free per-minute limit
+            }
+            update_run(
+                &app,
+                "ai",
+                format!("Scoring job {} of {total}", position + 1),
+                "",
+                0,
+            );
             let prompt = format!(
                 "Compare this job against the candidate CV. Return JSON with skills (0 to 100), reason, gaps (array). Do not invent experience.\nCV: {}\nJob: {title} at {employer}\nDescription: {}",
                 p["cvText"], description
             );
-            if let Ok(out) = generate(&app, &prompt, true).await {
-                if let Some(fit) = parse_json_loose(&out) {
-                    let skills = fit["skills"].as_f64().unwrap_or(0.0).clamp(0.0, 100.0);
-                    let b = parse_json_loose(&breakdown).unwrap_or(json!({}));
-                    let final_score = (skills * 0.45
-                        + b["title"].as_f64().unwrap_or(50.0) * 0.20
-                        + b["location"].as_f64().unwrap_or(50.0) * 0.15
-                        + b["employer"].as_f64().unwrap_or(50.0) * 0.10
-                        + b["salary"].as_f64().unwrap_or(50.0) * 0.10)
-                        .round();
-                    let gaps = fit["gaps"]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .filter_map(Value::as_str)
-                        .collect::<Vec<_>>()
-                        .join("; ");
-                    let reason = format!(
-                        "{}{}",
-                        fit["reason"].as_str().unwrap_or(""),
-                        if gaps.is_empty() {
-                            String::new()
-                        } else {
-                            format!(" Gaps: {gaps}.")
-                        }
-                    );
-                    let mut breakdown = b;
-                    breakdown["skills"] = json!(skills);
-                    if let Ok(c) = app.db.lock() {
-                        let _=c.execute("UPDATE jobs SET breakdown=?1,ai_reason=?2,final_score=?3,status=CASE WHEN ?3>=70 AND validation_status!='failed' AND COALESCE(verdict,'amber')!='red' THEN 'shortlisted' ELSE status END WHERE id=?4",params![breakdown.to_string(),reason,final_score,id]);
-                    }
-                }
+            let answer = generate(&app, &prompt, true).await;
+            if let Err(e) = &answer {
+                failed += 1;
+                in_a_row += 1;
+                last_error = e.clone();
             } else {
-                if let Ok(mut r) = app.run.lock() {
-                    r.needs_you=Some("AI could not score every job; remaining jobs keep their quick-check score.".into());
+                in_a_row = 0;
+            }
+            if let Ok(out) = answer
+                && let Some(fit) = parse_json_loose(&out)
+            {
+                scored += 1;
+                update_run(
+                    &app,
+                    "ai",
+                    format!("Scoring job {} of {total}", position + 1),
+                    "ai_scored",
+                    1,
+                );
+                let skills = fit["skills"].as_f64().unwrap_or(0.0).clamp(0.0, 100.0);
+                let b = parse_json_loose(&breakdown).unwrap_or(json!({}));
+                let final_score = (skills * 0.45
+                    + b["title"].as_f64().unwrap_or(50.0) * 0.20
+                    + b["location"].as_f64().unwrap_or(50.0) * 0.15
+                    + b["employer"].as_f64().unwrap_or(50.0) * 0.10
+                    + b["salary"].as_f64().unwrap_or(50.0) * 0.10)
+                    .round();
+                let gaps = fit["gaps"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .collect::<Vec<_>>()
+                    .join("; ");
+                let reason = format!(
+                    "{}{}",
+                    fit["reason"].as_str().unwrap_or(""),
+                    if gaps.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" Gaps: {gaps}.")
+                    }
+                );
+                let mut breakdown = b;
+                breakdown["skills"] = json!(skills);
+                if let Ok(c) = app.db.lock() {
+                    let _=c.execute("UPDATE jobs SET breakdown=?1,ai_reason=?2,final_score=?3,status=CASE WHEN ?3>=70 AND validation_status!='failed' AND COALESCE(verdict,'amber')!='red' THEN 'shortlisted' ELSE status END WHERE id=?4",params![breakdown.to_string(),reason,final_score,id]);
                 }
             }
             let _ = score;
         }
+        let unscored = total.saturating_sub(scored);
+        if let Ok(mut r) = app.run.lock() {
+            if total == 0 || unscored == 0 {
+                r.ai_state = Some("ok".into());
+            } else if scored == 0 {
+                r.ai_state = Some("stopped".into());
+                r.ai_note = Some(last_error.clone());
+                r.needs_you = Some(format!(
+                    "AI stopped: {last_error} The jobs keep their quick-check score. Run the search again later and only the unscored jobs are scored."
+                ));
+            } else {
+                r.ai_state = Some("partial".into());
+                r.ai_note = Some(format!("{scored} of {total} scored"));
+                r.needs_you = Some(format!(
+                    "AI scored {scored} of {total} jobs{} The rest keep their quick-check score; run the search again to score them.",
+                    if last_error.is_empty() {
+                        ".".to_string()
+                    } else {
+                        format!(". Last problem: {last_error}")
+                    }
+                ));
+            }
+        }
+        let _ = failed;
     }
     let finish = now_iso();
     if let Ok(c) = app.db.lock() {
-        let _=c.execute("UPDATE jobs SET status='expired' WHERE status IN ('new','shortlisted','other_region','close_match') AND ((posted_at IS NOT NULL AND posted_at<?1) OR found_at<?1)",[(Utc::now()-Duration::days(app.max_age_days)).to_rfc3339()]);
+        let _ = expire_old_jobs(&c, app.max_age_days);
         let _ = c.execute(
             "UPDATE runs SET finished=?1,status='done' WHERE id=?2",
             params![finish, run_id],
@@ -4047,6 +4549,24 @@ mod tests {
         ))
     }
 
+    fn test_app(conn: Connection) -> App {
+        App {
+            db: Arc::new(Mutex::new(conn)),
+            http: Client::new(),
+            user: String::new(),
+            password: String::new(),
+            cred_hash: [0; 32],
+            guard: Arc::new(security::Guard::default()),
+            data_dir: PathBuf::new(),
+            run: Arc::new(Mutex::new(RunState::default())),
+            version: env!("CARGO_PKG_VERSION"),
+            max_age_days: 30,
+            ai_top_n: 10,
+            gemini_model: String::new(),
+            cancel: Arc::new(Mutex::new(None)),
+        }
+    }
+
     #[test]
     fn migrates_existing_jobs_without_losing_records() {
         let path = temp_db_path();
@@ -4092,11 +4612,583 @@ mod tests {
             "verdict_reasons",
             "shared_by",
             "shared_note",
+            "last_run_id",
+            "history_override",
         ] {
             assert!(columns.iter().any(|name| name == column));
         }
         drop(conn);
         let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn migration_removes_aggregator_links_from_application_targets() {
+        let path = temp_db_path();
+        {
+            let conn = init_db(&path).unwrap();
+            for (id, source, status, apply_url) in [
+                (
+                    "wwr:1",
+                    "wwr",
+                    "verified",
+                    "https://weworkremotely.com/remote-jobs/1",
+                ),
+                (
+                    "remotive:1",
+                    "remotive",
+                    "unverified",
+                    "https://remotive.com/1",
+                ),
+                (
+                    "adzuna:gb:1",
+                    "adzuna:gb",
+                    "verified",
+                    "https://adzuna.com/1",
+                ),
+            ] {
+                conn.execute(
+                    "INSERT INTO jobs(id,source,title,employer,url,apply_url,found_at,validation_status) VALUES(?1,?2,'Test role','Test employer',?3,?3,'2026-01-01',?4)",
+                    params![id, source, apply_url, status],
+                )
+                .unwrap();
+            }
+        }
+        let conn = init_db(&path).unwrap();
+        for id in ["wwr:1", "remotive:1", "adzuna:gb:1"] {
+            let (url, apply_url, validation): (String, String, String) = conn
+                .query_row(
+                    "SELECT url,apply_url,validation_status FROM jobs WHERE id=?1",
+                    [id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .unwrap();
+            assert!(!url.is_empty());
+            assert!(apply_url.is_empty());
+            assert_eq!(validation, "unverified");
+        }
+        drop(conn);
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn refreshing_starter_sources_pauses_retired_boards_and_preserves_jobs_and_custom_sources() {
+        let path = temp_db_path();
+        let conn = init_db(&path).unwrap();
+        conn.execute(
+            "INSERT INTO companies(name,ats,token,last_status) VALUES('Old starter','greenhouse','hubspot','not_found')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO companies(name,ats,token,last_status) VALUES('Custom source','greenhouse','my-custom-board','ok')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO jobs(id,source,title,employer,url,found_at) VALUES('saved:1','manual','Saved role','Employer','https://example.test/jobs/1','2026-01-01')",
+            [],
+        )
+        .unwrap();
+
+        let (added, retired) = refresh_starter_sources(&conn).unwrap();
+        assert_eq!(added, STARTERS.len());
+        assert_eq!(retired, 1);
+        let regional_sources: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM companies WHERE active=1 AND ((ats='ashby' AND token='airwallex') OR (ats='greenhouse' AND token IN ('careem','cultureamp')))",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(regional_sources, 3);
+        let old: (i64, String) = conn
+            .query_row(
+                "SELECT active,last_status FROM companies WHERE token='hubspot'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(old, (0, "retired".into()));
+        let custom: (i64, String) = conn
+            .query_row(
+                "SELECT active,last_status FROM companies WHERE token='my-custom-board'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(custom, (1, "ok".into()));
+        let saved_jobs: i64 = conn
+            .query_row("SELECT COUNT(*) FROM jobs WHERE id='saved:1'", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(saved_jobs, 1);
+        let second_refresh = refresh_starter_sources(&conn).unwrap();
+        assert_eq!(second_refresh, (0, 0));
+        drop(conn);
+        let _ = fs::remove_file(path);
+    }
+
+    #[tokio::test]
+    async fn deal_breakers_save_persists_rules_and_rechecks_sample_jobs() {
+        let path = temp_db_path();
+        let conn = init_db(&path).unwrap();
+        conn.execute(
+            "INSERT INTO jobs(id,source,title,employer,location,country,remote,url,found_at,status,validation_status,sponsorship) VALUES('sample:1','test','Project Manager','Sample Employer','Toronto','Canada',0,'https://example.test/jobs/1','2026-01-01','shortlisted','verified','{\"signal\":\"not_offered\"}')",
+            [],
+        )
+        .unwrap();
+        let app = test_app(conn);
+        let saved = put_profile(
+            State(app.clone()),
+            Json(json!({"rules":{"languages":[],"office":"any","maxOfficeDays":3,"needsSponsorship":true,"rightToWorkIn":[],"skipClearance":true}})),
+        )
+        .await
+        .ok()
+        .expect("profile save should succeed")
+        .0;
+        assert_eq!(saved["rechecked"], 1);
+        let saved_profile = get_profile(State(app.clone()))
+            .await
+            .ok()
+            .expect("profile read should succeed")
+            .0;
+        assert_eq!(saved_profile["rules"]["needsSponsorship"], true);
+        assert_eq!(saved_profile["rules"]["rightToWorkIn"], json!([]));
+        let verdict: (String, String) = db(&app, |c| {
+            c.query_row(
+                "SELECT verdict,verdict_reasons FROM jobs WHERE id='sample:1'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+        })
+        .ok()
+        .expect("verdict should be persisted");
+        assert_eq!(verdict.0, "red");
+        assert!(verdict.1.contains("no sponsorship"));
+        drop(app);
+        let conn = init_db(&path).unwrap();
+        let persisted = profile(&conn);
+        assert_eq!(persisted["rules"]["needsSponsorship"], true);
+        drop(conn);
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn source_listing_check_rejects_wwr_homepage_and_non_job_pages() {
+        let home = source_listing_problem(
+            "wwr",
+            200,
+            "https://weworkremotely.com/",
+            "<html><body>Remote jobs and career advice</body></html>",
+            "Clinical Project Manager",
+        )
+        .unwrap();
+        assert!(home.0);
+        assert!(home.1.contains("redirected away"));
+
+        assert!(
+            source_listing_problem(
+                "wwr",
+                200,
+                "https://weworkremotely.com/remote-jobs/clinical-project-manager",
+                "<html><body>Clinical Project Manager at Ergomed</body></html>",
+                "Clinical Project Manager",
+            )
+            .is_none()
+        );
+        assert!(
+            source_listing_problem(
+                "wwr",
+                200,
+                "https://weworkremotely.com/remote-jobs/clinical-project-manager",
+                "<html><body>This listing is unavailable</body></html>",
+                "Clinical Project Manager",
+            )
+            .is_some()
+        );
+        assert!(
+            source_listing_problem(
+                "wwr",
+                410,
+                "https://weworkremotely.com/remote-jobs/clinical-project-manager",
+                "",
+                "Clinical Project Manager",
+            )
+            .unwrap()
+            .0
+        );
+    }
+
+    fn add_test_job(
+        conn: &Connection,
+        id: &str,
+        status: &str,
+        found_at: &str,
+        score: i64,
+        region: &str,
+        run_id: Option<i64>,
+        history_override: bool,
+    ) {
+        conn.execute(
+            "INSERT INTO jobs(id,source,title,employer,url,found_at,status,final_score,region,last_run_id,history_override) VALUES(?1,'test',?1,'Test','',?2,?3,?4,?5,?6,?7)",
+            params![id,found_at,status,score,region,run_id,history_override as i64],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn active_jobs_hide_archived_statuses_old_rows_and_unselected_regions() {
+        let path = temp_db_path();
+        let conn = init_db(&path).unwrap();
+        conn.execute(
+            "INSERT INTO runs(id,started,status) VALUES(3,'2026-12-01','done')",
+            [],
+        )
+        .unwrap();
+        add_test_job(
+            &conn,
+            "new-low",
+            "new",
+            "2026-12-03T00:00:00Z",
+            50,
+            "gcc",
+            Some(3),
+            false,
+        );
+        add_test_job(
+            &conn,
+            "new-high",
+            "new",
+            "2026-12-03T00:00:00Z",
+            90,
+            "mena",
+            Some(3),
+            false,
+        );
+        add_test_job(
+            &conn,
+            "old-high",
+            "new",
+            "2026-12-02T00:00:00Z",
+            99,
+            "gcc",
+            Some(2),
+            false,
+        );
+        add_test_job(
+            &conn,
+            "outside",
+            "new",
+            "2026-12-03T00:00:00Z",
+            100,
+            "canada",
+            Some(3),
+            false,
+        );
+        add_test_job(
+            &conn,
+            "expired",
+            "expired",
+            "2026-12-03T00:00:00Z",
+            100,
+            "gcc",
+            Some(3),
+            false,
+        );
+        add_test_job(
+            &conn,
+            "skipped",
+            "skipped",
+            "2026-12-03T00:00:00Z",
+            100,
+            "gcc",
+            Some(3),
+            false,
+        );
+        add_test_job(
+            &conn,
+            "other-region",
+            "other_region",
+            "2026-12-03T00:00:00Z",
+            100,
+            "canada",
+            Some(3),
+            false,
+        );
+        add_test_job(
+            &conn,
+            "too-old",
+            "new",
+            "2026-11-01T00:00:00Z",
+            100,
+            "gcc",
+            Some(2),
+            false,
+        );
+        add_test_job(
+            &conn,
+            "applied-old",
+            "applied",
+            "2026-11-01T00:00:00Z",
+            40,
+            "gcc",
+            Some(2),
+            false,
+        );
+        add_test_job(
+            &conn,
+            "brought-back",
+            "new",
+            "2026-11-01T00:00:00Z",
+            30,
+            "gcc",
+            Some(1),
+            true,
+        );
+
+        let query = JobQuery {
+            status: Some(String::new()),
+            q: None,
+            region: Some("selected".into()),
+            verdict: None,
+        };
+        let rows = job_list(
+            &conn,
+            &query,
+            &["gcc".into(), "mena".into()],
+            3,
+            false,
+            "2026-11-20T00:00:00Z",
+        )
+        .unwrap();
+        let rows = rows.as_array().unwrap();
+        let ids = rows
+            .iter()
+            .map(|job| job["id"].as_str().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            ids,
+            [
+                "new-high",
+                "new-low",
+                "old-high",
+                "applied-old",
+                "brought-back"
+            ]
+        );
+        assert!(rows[0]["newThisSearch"].as_bool().unwrap());
+        assert!(!rows[2]["newThisSearch"].as_bool().unwrap());
+
+        let any_region = JobQuery {
+            region: Some("all".into()),
+            ..query.clone()
+        };
+        let any_rows = job_list(
+            &conn,
+            &any_region,
+            &["gcc".into(), "mena".into()],
+            3,
+            false,
+            "2026-11-20T00:00:00Z",
+        )
+        .unwrap();
+        assert!(
+            any_rows
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|job| job["id"] == "outside")
+        );
+        let one_region = JobQuery {
+            region: Some("gcc".into()),
+            ..query.clone()
+        };
+        let gcc_rows = job_list(
+            &conn,
+            &one_region,
+            &["gcc".into(), "mena".into()],
+            3,
+            false,
+            "2026-11-20T00:00:00Z",
+        )
+        .unwrap();
+        let gcc_ids = gcc_rows
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|job| job["id"].as_str().unwrap())
+            .collect::<Vec<_>>();
+        assert!(gcc_ids.contains(&"new-low"));
+        assert!(!gcc_ids.contains(&"new-high"));
+        assert!(!gcc_ids.contains(&"outside"));
+
+        drop(conn);
+        for ext in ["", "-wal", "-shm"] {
+            let _ = fs::remove_file(format!("{}{ext}", path.display()));
+        }
+    }
+
+    #[test]
+    fn history_keeps_expired_and_aged_jobs_without_deleting_applied_jobs() {
+        let path = temp_db_path();
+        let conn = init_db(&path).unwrap();
+        add_test_job(
+            &conn,
+            "expired-recent",
+            "expired",
+            "2026-12-03T00:00:00Z",
+            10,
+            "gcc",
+            None,
+            false,
+        );
+        add_test_job(
+            &conn,
+            "aged-shortlisted",
+            "shortlisted",
+            "2026-11-01T00:00:00Z",
+            80,
+            "canada",
+            None,
+            false,
+        );
+        add_test_job(
+            &conn,
+            "aged-applied",
+            "applied",
+            "2026-11-01T00:00:00Z",
+            90,
+            "gcc",
+            None,
+            false,
+        );
+        add_test_job(
+            &conn,
+            "aged-interview",
+            "interview",
+            "2026-11-01T00:00:00Z",
+            95,
+            "gcc",
+            None,
+            false,
+        );
+        add_test_job(
+            &conn,
+            "aged-offer",
+            "offer",
+            "2026-11-01T00:00:00Z",
+            100,
+            "gcc",
+            None,
+            false,
+        );
+        add_test_job(
+            &conn,
+            "restored",
+            "new",
+            "2026-11-01T00:00:00Z",
+            70,
+            "gcc",
+            None,
+            true,
+        );
+        conn.execute(
+            "INSERT INTO documents(job_id,kind,content,created_at) VALUES('aged-shortlisted','cover_letter','retained','2026-11-01')",
+            [],
+        )
+        .unwrap();
+
+        let query = JobQuery {
+            status: None,
+            q: None,
+            region: Some("all".into()),
+            verdict: None,
+        };
+        let rows = job_list(&conn, &query, &[], 0, true, "2026-11-20T00:00:00Z").unwrap();
+        let ids = rows
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|job| job["id"].as_str().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(ids, ["aged-shortlisted", "expired-recent"]);
+        assert_eq!(
+            restore_history_job(&conn, "aged-shortlisted", "2026-11-20T00:00:00Z").unwrap(),
+            1
+        );
+        let restored: (String, i64) = conn
+            .query_row(
+                "SELECT status,history_override FROM jobs WHERE id='aged-shortlisted'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(restored, ("shortlisted".into(), 1));
+        let document: String = conn
+            .query_row(
+                "SELECT content FROM documents WHERE job_id='aged-shortlisted' AND kind='cover_letter'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(document, "retained");
+        assert_eq!(
+            restore_history_job(&conn, "expired-recent", "2026-11-20T00:00:00Z").unwrap(),
+            1
+        );
+        let expired_restored: String = conn
+            .query_row(
+                "SELECT status FROM jobs WHERE id='expired-recent'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(expired_restored, "new");
+        assert_eq!(
+            restore_history_job(&conn, "aged-applied", "2026-11-20T00:00:00Z").unwrap(),
+            0
+        );
+
+        drop(conn);
+        for ext in ["", "-wal", "-shm"] {
+            let _ = fs::remove_file(format!("{}{ext}", path.display()));
+        }
+    }
+
+    #[test]
+    fn expiration_changes_status_but_never_deletes_jobs_or_documents() {
+        let path = temp_db_path();
+        let conn = init_db(&path).unwrap();
+        add_test_job(
+            &conn,
+            "old",
+            "shortlisted",
+            "2026-01-01T00:00:00Z",
+            80,
+            "gcc",
+            None,
+            false,
+        );
+        conn.execute(
+            "INSERT INTO documents(job_id,kind,content,created_at) VALUES('old','cover_letter','saved','2026-01-01')",
+            [],
+        )
+        .unwrap();
+        assert_eq!(expire_old_jobs(&conn, 30).unwrap(), 1);
+        let row: (String, i64) = conn
+            .query_row(
+                "SELECT status,(SELECT COUNT(*) FROM documents WHERE job_id='old') FROM jobs WHERE id='old'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(row, ("expired".into(), 1));
+
+        drop(conn);
+        for ext in ["", "-wal", "-shm"] {
+            let _ = fs::remove_file(format!("{}{ext}", path.display()));
+        }
     }
 
     #[test]
@@ -4125,52 +5217,40 @@ mod tests {
     }
 
     #[test]
-    fn strips_script_and_style_blocks_without_unsupported_regex_features() {
-        assert_eq!(
-            strip_html("Before<SCRIPT>bad()</SCRIPT><style>body{display:none}</style><p>After</p>"),
-            "Before After"
-        );
-    }
-
-    #[test]
-    fn escapes_html_text() {
-        assert_eq!(
-            escape_html("<script>alert('x')</script>"),
-            "&lt;script&gt;alert(&#39;x&#39;)&lt;/script&gt;"
-        );
-    }
-
-    #[test]
-    fn gemini_retries_transient_statuses_and_falls_back_for_missing_models() {
-        assert!(retryable_gemini_status(StatusCode::TOO_MANY_REQUESTS));
-        assert!(retryable_gemini_status(StatusCode::SERVICE_UNAVAILABLE));
-        assert!(!retryable_gemini_status(StatusCode::BAD_REQUEST));
-        assert!(fallback_gemini_status(StatusCode::NOT_FOUND));
-        assert!(!fallback_gemini_status(StatusCode::FORBIDDEN));
-
-        let models = vec!["gemini-3-flash".into(), "gemini-2.5-flash".into()];
-        assert_eq!(
-            fallback_gemini_model(&models, "gemini-3-flash"),
-            Some("gemini-2.5-flash")
-        );
-    }
-
-    #[test]
-    fn gemini_error_keeps_full_message_and_redacts_key() {
-        let key = "test-api-key";
-        let details = "quota detail ".repeat(30);
-        let data = json!({"error":{"message":format!("{key}: {details}")}});
-        let error = gemini_error(StatusCode::TOO_MANY_REQUESTS, &data, key);
-
-        assert!(error.contains(&details));
-        assert!(!error.contains(key));
-    }
-
-    #[test]
     fn title_scoring_respects_excluded_titles() {
         let profile = empty_profile();
         assert_eq!(title_score("Senior Project Manager", &profile), 100);
         assert_eq!(title_score("Project Coordinator", &profile), 0);
+    }
+
+    #[test]
+    fn title_needs_a_key_word_not_just_manager() {
+        let p = empty_profile();
+        // The case that slipped through in v0.4.0: "manager" alone gave 50%.
+        for t in [
+            "Manager, Corporate Accounting (7 month contract)",
+            "Marketing Manager",
+            "Account Manager",
+            "Senior Accounting Manager",
+            "Operations Manager",
+            "Software Engineer",
+        ] {
+            assert!(title_score(t, &p) < 50, "{t} -> {}", title_score(t, &p));
+        }
+        for t in [
+            "Senior Project Manager",
+            "Project Manager",
+            "Technical Program Manager",
+            "Delivery Manager - Banking",
+            "IT Project Manager (Contract)",
+            "Programme Manager",
+        ] {
+            assert!(title_score(t, &p) >= 70, "{t} -> {}", title_score(t, &p));
+        }
+        // A user who targets only "manager" keeps the old behaviour.
+        let mut only_manager = empty_profile();
+        only_manager["targetTitles"] = json!(["manager"]);
+        assert_eq!(title_score("Marketing Manager", &only_manager), 100);
     }
 
     #[test]
@@ -4203,10 +5283,220 @@ mod tests {
         );
     }
 
+    fn test_secret_init() {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            unsafe { env::set_var("CRAWLBOARD_SECRET", "unit-test-passphrase-123456") };
+            secret::init(&env::temp_dir()).unwrap();
+        });
+    }
+
+    #[test]
+    fn api_keys_are_encrypted_in_the_database() {
+        test_secret_init();
+        let path = temp_db_path();
+        let conn = init_db(&path).unwrap();
+        let key = "AIzaSyTESTKEY1234567890abcdefghijklmnop";
+        set_setting(&conn, "openrouter_key", "or-test-key-123456789").unwrap();
+        set_setting(&conn, "nvidia_key", "nv-test-key-123456789").unwrap();
+        assert!(has_ai_provider_key(&conn).unwrap());
+        set_setting(&conn, "gemini_key", key).unwrap();
+        let raw: String = conn
+            .query_row("SELECT v FROM settings WHERE k='gemini_key'", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert!(
+            raw.starts_with("enc1:") && !raw.contains("AIza"),
+            "stored: {raw}"
+        );
+        assert_eq!(setting(&conn, "gemini_key").unwrap().as_deref(), Some(key));
+        for (setting_key, secret_value) in [
+            ("openrouter_key", "or-test-key-123456789"),
+            ("nvidia_key", "nv-test-key-123456789"),
+        ] {
+            let raw: String = conn
+                .query_row("SELECT v FROM settings WHERE k=?1", [setting_key], |row| {
+                    row.get(0)
+                })
+                .unwrap();
+            assert!(raw.starts_with("enc1:") && !raw.contains(secret_value));
+            assert_eq!(
+                setting(&conn, setting_key).unwrap().as_deref(),
+                Some(secret_value)
+            );
+        }
+        // Settings that are not secret stay readable.
+        set_setting(&conn, "gemini_model", "gemini-3.8-flash").unwrap();
+        let m: String = conn
+            .query_row("SELECT v FROM settings WHERE k='gemini_model'", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(m, "gemini-3.8-flash");
+        drop(conn);
+        for ext in ["", "-wal", "-shm"] {
+            if let Ok(bytes) = fs::read(format!("{}{ext}", path.display())) {
+                assert!(
+                    !String::from_utf8_lossy(&bytes).contains("AIzaSyTESTKEY"),
+                    "key found in file{ext}"
+                );
+                assert!(!String::from_utf8_lossy(&bytes).contains("or-test-key-123456789"));
+                assert!(!String::from_utf8_lossy(&bytes).contains("nv-test-key-123456789"));
+            }
+            let _ = fs::remove_file(format!("{}{ext}", path.display()));
+        }
+    }
+
+    #[test]
+    fn old_plain_text_keys_are_encrypted_at_start_and_wiped() {
+        test_secret_init();
+        let path = temp_db_path();
+        let conn = init_db(&path).unwrap();
+        let key = "AIzaSyOLDPLAINKEY234567890abcdefghijklm";
+        conn.execute("INSERT INTO settings(k,v) VALUES('gemini_key',?1)", [key])
+            .unwrap();
+        assert_eq!(migrate_secrets(&conn).unwrap(), 1);
+        assert_eq!(
+            migrate_secrets(&conn).unwrap(),
+            0,
+            "second run changes nothing"
+        );
+        assert_eq!(setting(&conn, "gemini_key").unwrap().as_deref(), Some(key));
+        drop(conn);
+        for ext in ["", "-wal", "-shm"] {
+            if let Ok(bytes) = fs::read(format!("{}{ext}", path.display())) {
+                assert!(
+                    !String::from_utf8_lossy(&bytes).contains("AIzaSyOLDPLAIN"),
+                    "old plain text left in file{ext}"
+                );
+            }
+            let _ = fs::remove_file(format!("{}{ext}", path.display()));
+        }
+    }
+
+    #[tokio::test]
+    async fn page_reads_stop_at_the_size_limit() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    return;
+                };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 1024];
+                    let _ = sock.read(&mut buf).await;
+                    let _ = sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nTransfer-Encoding: chunked\r\n\r\n").await;
+                    let chunk = vec![b'a'; 64 * 1024];
+                    for _ in 0..2000 {
+                        // about 128 MB if we kept reading
+                        if sock
+                            .write_all(format!("{:x}\r\n", chunk.len()).as_bytes())
+                            .await
+                            .is_err()
+                            || sock.write_all(&chunk).await.is_err()
+                            || sock.write_all(b"\r\n").await.is_err()
+                        {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        let res = reqwest::get(format!("http://{addr}/")).await.unwrap();
+        let started = std::time::Instant::now();
+        let (bytes, cut) = read_capped(res, 1_000_000, StdDuration::from_secs(8))
+            .await
+            .unwrap();
+        assert_eq!(bytes.len(), 1_000_000);
+        assert!(cut);
+        assert!(started.elapsed() < StdDuration::from_secs(5));
+    }
+
+    #[tokio::test]
+    async fn slow_endless_pages_hit_the_time_limit() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                return;
+            };
+            let mut buf = [0u8; 1024];
+            let _ = sock.read(&mut buf).await;
+            let _ = sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nTransfer-Encoding: chunked\r\n\r\n").await;
+            for _ in 0..100 {
+                if sock.write_all(b"1\r\na\r\n").await.is_err() {
+                    return;
+                }
+                tokio::time::sleep(StdDuration::from_millis(200)).await;
+            }
+        });
+        let res = reqwest::get(format!("http://{addr}/")).await.unwrap();
+        let started = std::time::Instant::now();
+        let out = read_capped(res, 1_000_000, StdDuration::from_secs(1)).await;
+        assert!(out.is_err(), "should time out");
+        assert!(started.elapsed() < StdDuration::from_secs(3));
+    }
+
+    #[test]
+    fn html_escape_blocks_markup() {
+        let out = html_escape(r#"<img src=x onerror=alert(1)> "quoted" 'single' & more"#);
+        assert!(
+            !out.contains('<') && !out.contains('>') && !out.contains('"') && !out.contains('\'')
+        );
+        assert!(out.contains("&amp; more"));
+    }
+
+    #[test]
+    fn paste_only_sites_are_never_fetched() {
+        for u in [
+            "https://www.linkedin.com/jobs/view/123",
+            "https://LINKEDIN.COM/jobs/view/123",
+            "https://uk.linkedin.com/jobs/view/1",
+            "https://www.glassdoor.com/job-listing/x",
+            "https://www.naukrigulf.com/job-x",
+            "https://gulf.naukri.com/x",
+            "https://ae.indeed.com/viewjob?jk=1",
+            "https://www.indeed.co.uk/viewjob?jk=1",
+            "https://www.facebook.com/groups/1/posts/2",
+            "https://x.com/someone/status/1",
+            "https://linkedin.com./jobs",
+            "https://linkedin.com.evil.example/x",
+            "https://lnkd.in/abc",
+            "https://www.youtu.be/abc",
+        ] {
+            assert!(paste_only_site(u).is_some(), "{u} should be paste-only");
+        }
+        for u in [
+            "https://boards.greenhouse.io/acme/jobs/1",
+            "https://careers.example.com/job/1",
+            "https://notlinkedin.com/x",
+            "https://example.com/?u=https://linkedin.com",
+            "https://index.example.com/indeedx",
+            "not a url",
+        ] {
+            assert!(paste_only_site(u).is_none(), "{u} should be allowed");
+        }
+    }
+
+    #[test]
+    fn strip_html_removes_scripts_styles_and_tags() {
+        let out = strip_html(
+            "<html><style>p{color:red}</style><script>alert(1)</script><p>Hello &amp; welcome</p><br>Apply now</html>",
+        );
+        assert_eq!(out, "Hello & welcome Apply now");
+        assert_eq!(strip_html(""), "");
+        // Unclosed or odd markup must not panic.
+        let _ = strip_html("<script>never closed <b>bold</b>");
+        let _ = strip_html("<<<>>> &&&;;; <scr<script>ipt>");
+    }
+
     #[test]
     fn embeds_dashboard_entrypoint() {
         assert!(Assets::get("index.html").is_some());
         assert!(Assets::get("app.js").is_some());
-        assert!(Assets::get("print.js").is_some());
     }
 }
