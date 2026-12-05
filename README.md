@@ -33,23 +33,59 @@ Open `http://localhost:3010`. The release executable is created at `target/relea
 
 ## Run with Docker
 
-```powers
+```powershell
 Copy-Item .env.example .env
 docker compose up -d --build
 ```
 
 Open `http://localhost:3010`. Docker binds to `127.0.0.1` by default. Keep it local unless you deliberately configure a secure remote deployment and set both `CRAWLBOARD_USER` and `CRAWLBOARD_PASSWORD`.
 
-## Testing
-
-Run the Rust unit tests with `cargo test` and check formatting with
-`cargo fmt --check`. The five documented manual cases cover login, adding jobs,
-sponsorship signals, preparing a friend-sharing draft, and application
-follow-ups. See [the test cases and latest run results](docs/test-cases.md).
-Sharing only prepares a draft; Crawlboard does not send email.
-
 ## Data and privacy
 
-- API keys and profile data are kept in the local SQLite database or provided through environment variables; never commit `.env` or your `data/` directory.
+- API keys (Gemini, OpenRouter, NVIDIA, Adzuna) are encrypted (AES-256-GCM) before they are saved. The lock key lives in the `secrets/` folder (or in `CRAWLBOARD_SECRET`), kept apart from `data/`. Never commit `.env`, `data/` or `secrets/`, and keep all three out of OneDrive and other synced folders.
+- AI prompts contain relevant CV and job details. Gemini is tried first, followed by configured OpenRouter and NVIDIA keys. A failed provider may have received the prompt before it failed; the prompt can then be sent to a fallback provider. Each service may process or retain prompts under its own terms. Crawlboard's Settings page shows provider-specific notices and offers a connectivity test that sends no CV or job details.
+- Provider keys are sent only to their configured service in an authorization header, and never written to logs.
+- Crawlboard never fetches LinkedIn, Glassdoor, Naukri/Naukrigulf, Indeed-style or social-media pages (their terms forbid automated access). Open them yourself and paste the text into "Add job".
 - If `data/flexiops.db` exists and `data/crawlboard.db` does not, Crawlboard continues using the existing database and adds missing columns without deleting its records.
-- `cargo test` runs the Rust unit tests; `cargo fmt --check` checks formatting; `cargo build --release` builds the standalone server executable.
+
+## Security
+
+- Login with constant-time password check and lockout after repeated failures.
+- Requests for unknown host names or from other websites are refused (blocks DNS rebinding and cross-site requests).
+- Per-route rate limits, 1 MB request limit, capped page and API reads, SSRF-safe link fetching.
+- Container runs as a non-root user, read-only, all Linux capabilities dropped.
+
+## Version history
+
+### v0.6.1 "Job History & AI Providers"
+- Jobs now honor the Active filter, selected Today regions, explicit region choices, and newest-search-first ordering.
+- Expired jobs and jobs found more than 14 days ago move to a non-destructive History page; applied, interview, and offer jobs are exempt from age-based archiving.
+- Bring back archived jobs without losing their documents or application history.
+- Add encrypted OpenRouter and NVIDIA keys as fallbacks after Gemini, with provider-specific privacy notices and provider connectivity checks.
+- Third-party feed links are no longer presented as employer application links; source listings are checked before opening, and stale We Work Remotely redirects are blocked.
+- “Employer feed” means a job was read from the employer's job system; Crawlboard separately checks the application destination before opening it.
+- Refresh the starter job sources to nine tested employer boards spanning Canada, Australia, and the Gulf; previous built-in sources outside that set are paused, never deleted. See the [live source check](docs/job-sources.md).
+- Source strategy favors employer ATS feeds and explicitly configured job APIs, not scraped job-board pages. Public feed access alone does not grant commercial reuse or referral rights; review source terms and obtain partner approval before monetizing listings or application clicks.
+
+### v0.5.1 "Clear Messages"
+- Adding a friend whose email is already saved now says so clearly instead of "Database operation failed".
+- Jobs marked Rejected or No response leave the main list (still under their own filter).
+- Marking a job Rejected or Skipped asks for confirmation first.
+- New "Stop search" button while a search is running; the progress card says "Search stopped by you" and keeps the jobs found so far.
+- If saving your regions fails, the Today page now says "NOT saved" instead of silently keeping the old ones.
+- Includes everything from v0.5.0.
+
+### v0.5.0 "Hardened Core"
+- Fixed a crash when reading some job pages.
+- Gemini: automatic retry and fallback to other models, a "Check all models" button, short clear error messages, honest "AI stopped" status in the progress card.
+- Security: constant-time login and lockout, Host/Origin checks, encrypted API keys with a separate `secrets/` folder, capped page reads, rate limits.
+- Libraries upgraded (SQLite, sha2); `chrono` removed; `cargo audit` reports no known issues.
+- Paste-only rule for LinkedIn, Glassdoor, Naukri and social sites.
+- Title matching now needs at least one real key word (not just "Manager" or "Senior").
+- Orange buttons, light-green model chips, colour-coded progress steps.
+- "Run every day at" now uses your local time zone.
+- Renamed from flexiOps to Crawlboard throughout.
+
+## Testing
+
+`cargo test` runs 43 unit tests; `cargo fmt --check` checks formatting. See [the test cases](docs/test-cases.md) and [starter source check](docs/job-sources.md).

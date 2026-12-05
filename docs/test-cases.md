@@ -23,6 +23,21 @@ passed on a fresh browser origin after rebuilding. No email was sent.
 
 This is a focused manual test run, not exhaustive validation of every feature.
 
+## v0.6.1 regression coverage
+
+The automated Rust suite covers the following with local data and a loopback
+mock provider. It does not send prompts or credentials to real AI services.
+
+| Area | Expected |
+| --- | --- |
+| Active jobs | Empty and Active status filters exclude expired, skipped, rejected, and other-region jobs; the selected-region filter excludes out-of-region results. |
+| Search ordering | Current-run jobs appear first, score-sorted ahead of older results; Any region and a single-region override are honored. |
+| History | Expired and 14-day-old eligible jobs remain stored; applied/interview/offer jobs are exempt; Bring back restores a job and retains its saved documents. |
+| AI providers | OpenAI-compatible JSON requests and responses are exercised against a local mock server; OpenRouter and NVIDIA keys are encrypted at rest. |
+| Job-source links | Third-party aggregator URLs are not used as employer application links; We Work Remotely homepage redirects and pages without the job title are blocked. |
+| Deal-breakers | Saving rules persists them and recomputes a fictional job's verdict; the test uses an isolated database. |
+| Starter sources | Refresh pauses retired built-in boards, adds nine verified feed sources across the target regions, preserves custom sources and saved jobs, and is repeatable. |
+
 ## TC-01 — Dashboard loads and login is enforced
 
 **Preconditions:** Crawlboard is running locally with a test username and
