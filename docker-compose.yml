@@ -7,13 +7,27 @@ services:
     init: true
     security_opt:
       - no-new-privileges:true
-    env_file: .env
+    cap_drop:
+      - ALL
+    read_only: true
+    tmpfs:
+      - /tmp
+    mem_limit: 768m
+    pids_limit: 200
+    env_file: "${CRAWLBOARD_ENV_FILE:-.env}"
     environment:
       - PORT=3010
       - DATA_DIR=/app/data
       - CRAWLBOARD_INTERNAL_BIND=0.0.0.0
       - TZ=Asia/Dubai
+      - CRAWLBOARD_UTC_OFFSET_MINUTES=${CRAWLBOARD_UTC_OFFSET_MINUTES:-240}
     ports:
       - "${CRAWLBOARD_BIND:-127.0.0.1}:3010:3010"
     volumes:
-      - ./data:/app/data
+      - type: bind
+        source: "${CRAWLBOARD_DATA_DIR:-./data}"
+        target: /app/data
+      # The key that locks your saved API keys lives here, apart from the database.
+      - type: bind
+        source: "${CRAWLBOARD_SECRET_DIR:-./secrets}"
+        target: /app/secrets

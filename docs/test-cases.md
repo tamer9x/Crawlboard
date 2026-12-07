@@ -23,6 +23,37 @@ passed on a fresh browser origin after rebuilding. No email was sent.
 
 This is a focused manual test run, not exhaustive validation of every feature.
 
+## v0.7.1 regression coverage
+
+The automated Rust suite covers privacy and reliability behavior using local
+data; tests do not send prompts or credentials to real AI services.
+
+| Area | Expected |
+| --- | --- |
+| Job retention | Shortlisted and brought-back jobs are retained, and manually added jobs are not removed by region filtering. |
+| Backups | Export omits secret settings; restore merges missing records without overwriting existing conflicts. |
+| Provider privacy | Automatic fallback defaults off and requires explicit opt-in; Gemini usage is estimated locally and respects the configured local cap. |
+| Outbound activity | External-call records include service and CV-inclusion metadata without prompt or CV content. |
+| Company-board health | Consecutive failures are counted and a successful check resets the count. |
+| Request safety | Check/test and manual-scoring routes have explicit rate and request-size limits. |
+
+## v0.6.1 regression coverage
+
+The automated Rust suite covers the following with local data and a loopback
+mock provider. It does not send prompts or credentials to real AI services.
+
+| Area | Expected |
+| --- | --- |
+| Active jobs | Empty and Active status filters exclude expired, skipped, rejected, and other-region jobs; the selected-region filter excludes out-of-region results. |
+| Search ordering | Current-run jobs appear first, score-sorted ahead of older results; Any region and a single-region override are honored. |
+| History | Expired and 14-day-old eligible jobs remain stored; applied/interview/offer jobs are exempt; Bring back restores a job and retains its saved documents. |
+| AI providers | OpenAI-compatible JSON requests and responses are exercised against a local mock server; OpenRouter and NVIDIA keys are encrypted at rest. |
+| Job-source links | Third-party aggregator URLs are not used as employer application links; We Work Remotely homepage redirects and pages without the job title are blocked. |
+| Deal-breakers | Saving rules persists them and recomputes a fictional job's verdict; the test uses an isolated database. |
+| Starter sources | Refresh pauses retired built-in boards, adds nine verified feed sources across the target regions, preserves custom sources and saved jobs, and is repeatable. |
+| Job passport | Source/application link checks save their outcome and timestamp; sponsorship that is not mentioned stays Unknown; issue reports are saved locally only. |
+| Search counts | Today labels database-wide totals and distinguishes saved matches from saved-but-hidden region/title matches. |
+
 ## TC-01 — Dashboard loads and login is enforced
 
 **Preconditions:** Crawlboard is running locally with a test username and
@@ -89,3 +120,53 @@ friend in the Friends list and a sample job with a public posting URL.
 
 **Expected:** The job remains marked as applied after refresh, and the
    follow-up reminders are shown for that job.
+
+## TC-06 — Review a job passport and report a listing issue
+
+**Preconditions:** Signed in to an isolated local test instance with a fictional
+job whose source, sponsorship signal, and link-check result are known.
+
+**Steps:**
+1. Open the job and review the Trust & eligibility passport.
+2. Check the source listing or application link using the available button.
+3. Submit a fictional “Wrong or misleading link” report with a short note.
+4. Reopen the job details and review the saved check and report.
+
+**Expected:** The passport distinguishes employer-feed information from a
+rechecked page, shows “Not stated / unknown” when sponsorship is not mentioned,
+and records the latest link-check result and time. The issue report is retained
+in the local database only; no external request is made.
+
+## TC-07 — Reconcile search totals with visible Jobs results
+
+**Preconditions:** An isolated local test database with jobs in multiple
+regions and statuses.
+
+**Steps:**
+1. Run a search that saves an in-region job and out-of-region or close-match
+   jobs.
+2. Review the Today totals and progress summary.
+3. Open Jobs with the default filters, then broaden to Everything + Any region.
+
+**Expected:** Today explains that status tiles are saved-job totals and that
+the Jobs count follows its filters. Progress distinguishes newly saved jobs
+from saved matches hidden by region/title filters.
+
+## TC-08 — Job-panel actions, validation, reporting, and exports
+
+**Preconditions:** Signed in to an isolated local instance with fictional jobs
+and a mock or safe public job-posting URL.
+
+**Steps:**
+1. Mark a sample job as **Applied** and confirm the panel closes and the
+   Applied filter shows the updated status.
+2. Open a job marked **Failed check**, choose **Validate/check job post**, and
+   review the result message and updated last-check details.
+3. Report a wrong application link, then check the Jobs row and **Log**.
+4. Generate the cover letter and tailored CV; download the cover letter text.
+
+**Expected:** Applying closes the panel. Checking makes a request only for the
+selected job, leaves its panel open, and displays the result. Reporting closes
+the panel, adds an issue badge to the job row, and records the issue type and
+note in the local event log. Generated CV and cover-letter controls show green
+ready states, and the cover-letter export downloads a text file.
