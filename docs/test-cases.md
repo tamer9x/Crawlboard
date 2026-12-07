@@ -23,6 +23,20 @@ passed on a fresh browser origin after rebuilding. No email was sent.
 
 This is a focused manual test run, not exhaustive validation of every feature.
 
+## v0.7.1 regression coverage
+
+The automated Rust suite covers privacy and reliability behavior using local
+data; tests do not send prompts or credentials to real AI services.
+
+| Area | Expected |
+| --- | --- |
+| Job retention | Shortlisted and brought-back jobs are retained, and manually added jobs are not removed by region filtering. |
+| Backups | Export omits secret settings; restore merges missing records without overwriting existing conflicts. |
+| Provider privacy | Automatic fallback defaults off and requires explicit opt-in; Gemini usage is estimated locally and respects the configured local cap. |
+| Outbound activity | External-call records include service and CV-inclusion metadata without prompt or CV content. |
+| Company-board health | Consecutive failures are counted and a successful check resets the count. |
+| Request safety | Check/test and manual-scoring routes have explicit rate and request-size limits. |
+
 ## v0.6.1 regression coverage
 
 The automated Rust suite covers the following with local data and a loopback

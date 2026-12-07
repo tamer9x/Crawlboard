@@ -21,6 +21,8 @@ use serde_json::{Value, json};
 use std::{
     collections::{HashMap, HashSet},
     env,
+    fs::{self, OpenOptions},
+    io::Write,
     net::SocketAddr,
     path::{Path as FsPath, PathBuf},
     sync::{Arc, LazyLock, Mutex, OnceLock},
@@ -30,7 +32,7 @@ use tokio::time::timeout;
 use url::Url;
 use uuid::Uuid;
 
-const VERSION_NAME: &str = "Job History & AI Providers";
+const VERSION_NAME: &str = "Privacy & Reliability";
 
 #[derive(RustEmbed)]
 #[folder = "public/"]
@@ -45,6 +47,7 @@ struct App {
     cred_hash: [u8; 32],
     guard: Arc<security::Guard>,
     data_dir: PathBuf,
+    db_path: PathBuf,
     run: Arc<Mutex<RunState>>,
     version: &'static str,
     max_age_days: i64,
@@ -92,6 +95,7 @@ impl Default for RunState {
 
 type ApiResult<T> = Result<T, ApiError>;
 
+#[derive(Debug)]
 struct ApiError(StatusCode, String);
 
 impl IntoResponse for ApiError {
@@ -116,6 +120,76 @@ fn db<T>(app: &App, f: impl FnOnce(&Connection) -> rusqlite::Result<T>) -> ApiRe
     })
 }
 
+fn outbound_start(
+    app: &App,
+    service: &str,
+    task: &str,
+    cv_included: bool,
+    estimated_tokens: usize,
+) -> Result<i64, String> {
+    let conn = app
+        .db
+        .lock()
+        .map_err(|_| "Could not record outbound activity: database lock poisoned.".to_owned())?;
+    conn.execute(
+        "INSERT INTO outbound_calls(ts,service,task,cv_included,estimated_tokens,result) VALUES(?1,?2,?3,?4,?5,'pending')",
+        params![now_iso(), service, task, cv_included as i64, estimated_tokens as i64],
+    )
+    .map_err(|error| {
+        eprintln!("outbound audit write failed: {error}");
+        "Could not record outbound activity.".to_owned()
+    })?;
+    Ok(conn.last_insert_rowid())
+}
+
+fn outbound_finish(app: &App, id: i64, result: &str) -> Result<(), String> {
+    let conn = app
+        .db
+        .lock()
+        .map_err(|_| "Could not update outbound activity: database lock poisoned.".to_owned())?;
+    conn.execute(
+        "UPDATE outbound_calls SET result=?1 WHERE id=?2",
+        params![result, id],
+    )
+    .map_err(|error| {
+        eprintln!("outbound audit update failed: {error}");
+        "Could not update outbound activity.".to_owned()
+    })?;
+    Ok(())
+}
+
+fn gemini_outbound_start(
+    app: &App,
+    task: &str,
+    cv_included: bool,
+    estimated_tokens: usize,
+) -> Result<i64, String> {
+    let conn = app
+        .db
+        .lock()
+        .map_err(|_| "Could not check the Gemini usage cap: database lock poisoned.".to_owned())?;
+    let (used, cap) = gemini_usage_values(&conn)
+        .map_err(|error| format!("Could not check the Gemini usage cap: {error}"))?;
+    if cap > 0 && used.saturating_add(estimated_tokens as i64) > cap {
+        return Err(format!(
+            "The local Gemini estimate would exceed your monthly safety cap ({used} used, {cap} cap). Raise the cap in Settings or wait for the next month."
+        ));
+    }
+    conn.execute(
+        "INSERT INTO outbound_calls(ts,service,task,cv_included,estimated_tokens,result) VALUES(?1,'Gemini',?2,?3,?4,'pending')",
+        params![now_iso(), task, cv_included as i64, estimated_tokens as i64],
+    )
+    .map_err(|error| {
+        eprintln!("outbound audit write failed: {error}");
+        "Could not record outbound activity.".to_owned()
+    })?;
+    Ok(conn.last_insert_rowid())
+}
+
+fn estimated_tokens(prompt: &str) -> usize {
+    prompt.chars().count().saturating_add(3) / 4
+}
+
 fn setting(conn: &Connection, key: &str) -> rusqlite::Result<Option<String>> {
     let raw: Option<String> = conn
         .query_row("SELECT v FROM settings WHERE k=?1", [key], |r| r.get(0))
@@ -132,6 +206,10 @@ fn setting(conn: &Connection, key: &str) -> rusqlite::Result<Option<String>> {
         });
     }
     Ok(raw)
+}
+
+fn setting_enabled(value: Option<String>) -> bool {
+    value.is_some_and(|value| value.trim().eq_ignore_ascii_case("true"))
 }
 
 fn set_setting(conn: &Connection, key: &str, value: &str) -> rusqlite::Result<()> {
@@ -319,7 +397,8 @@ fn init_db(path: &FsPath) -> rusqlite::Result<Connection> {
         id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL,
         ats TEXT NOT NULL CHECK(ats IN ('greenhouse','lever','ashby')), token TEXT NOT NULL,
         country TEXT NOT NULL DEFAULT '', active INTEGER NOT NULL DEFAULT 1,
-        last_status TEXT NOT NULL DEFAULT 'untested', last_checked TEXT, UNIQUE(ats,token)
+        last_status TEXT NOT NULL DEFAULT 'untested', last_checked TEXT,
+        failure_count INTEGER NOT NULL DEFAULT 0, UNIQUE(ats,token)
       );
       CREATE TABLE IF NOT EXISTS jobs (
         id TEXT PRIMARY KEY, source TEXT NOT NULL, title TEXT NOT NULL, employer TEXT NOT NULL,
@@ -357,6 +436,12 @@ fn init_db(path: &FsPath) -> rusqlite::Result<Connection> {
         id INTEGER PRIMARY KEY AUTOINCREMENT, started TEXT NOT NULL, finished TEXT,
         status TEXT NOT NULL, stats TEXT NOT NULL DEFAULT '{}'
       );
+      CREATE TABLE IF NOT EXISTS outbound_calls (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, ts TEXT NOT NULL, service TEXT NOT NULL,
+        task TEXT NOT NULL, cv_included INTEGER NOT NULL DEFAULT 0,
+        estimated_tokens INTEGER NOT NULL DEFAULT 0, result TEXT NOT NULL DEFAULT 'pending'
+      );
+      CREATE INDEX IF NOT EXISTS idx_outbound_calls_ts ON outbound_calls(ts);
     "#)?;
     for (column, declaration) in [
         ("region", "TEXT"),
@@ -376,6 +461,12 @@ fn init_db(path: &FsPath) -> rusqlite::Result<Connection> {
     ] {
         ensure_column(&conn, "jobs", column, declaration)?;
     }
+    ensure_column(
+        &conn,
+        "companies",
+        "failure_count",
+        "INTEGER NOT NULL DEFAULT 0",
+    )?;
     conn.execute(
         "UPDATE jobs SET apply_url='' WHERE (source IN ('wwr','remotive') OR source LIKE 'adzuna:%') AND apply_url<>''",
         [],
@@ -557,6 +648,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         user,
         password,
         data_dir,
+        db_path: db_path.clone(),
         run: Arc::new(Mutex::new(RunState::default())),
         cancel: Arc::new(Mutex::new(None)),
         version: env!("CARGO_PKG_VERSION"),
@@ -646,26 +738,60 @@ fn routes() -> Router<App> {
         .route("/api/verdicts/recompute", post(recompute_verdicts))
         .route("/api/regions", get(get_regions).put(put_regions))
         .route("/api/settings", get(get_settings).put(put_settings))
-        .route("/api/ai/test", post(gemini_test))
-        .route("/api/ai/test/{provider}", post(ai_provider_test))
+        .route(
+            "/api/backup",
+            get(export_backup)
+                .put(import_backup)
+                .layer(DefaultBodyLimit::max(20 * 1024 * 1024)),
+        )
+        .route("/api/data/health", get(data_health))
+        .route("/api/data", delete(wipe_data))
+        .route("/api/privacy/outbound", get(outbound_history))
+        .route("/api/usage", get(ai_usage))
+        .route(
+            "/api/ai/test",
+            post(gemini_test).layer(DefaultBodyLimit::max(32 * 1024)),
+        )
+        .route(
+            "/api/ai/test/{provider}",
+            post(ai_provider_test).layer(DefaultBodyLimit::max(32 * 1024)),
+        )
         .route("/api/gemini/models", get(gemini_models))
-        .route("/api/gemini/test", post(gemini_test))
-        .route("/api/gemini/check-all", post(gemini_check_all))
+        .route(
+            "/api/gemini/test",
+            post(gemini_test).layer(DefaultBodyLimit::max(32 * 1024)),
+        )
+        .route(
+            "/api/gemini/check-all",
+            post(gemini_check_all).layer(DefaultBodyLimit::max(32 * 1024)),
+        )
         .route("/api/places", get(get_places).put(put_places))
         .route("/api/companies", get(companies).post(add_companies))
         .route("/api/companies/seed", post(seed_companies))
-        .route("/api/companies/test", post(test_companies))
+        .route(
+            "/api/companies/test",
+            post(test_companies).layer(DefaultBodyLimit::max(32 * 1024)),
+        )
         .route("/api/companies/{id}", delete(delete_company))
         .route("/api/companies/{id}/toggle", post(toggle_company))
         .route("/api/jobs", get(jobs))
         .route("/api/history", get(history_jobs))
-        .route("/api/jobs/manual", post(add_manual))
-        .route("/api/jobs/from-link", post(add_from_link))
+        .route(
+            "/api/jobs/manual",
+            post(add_manual).layer(DefaultBodyLimit::max(128 * 1024)),
+        )
+        .route(
+            "/api/jobs/from-link",
+            post(add_from_link).layer(DefaultBodyLimit::max(128 * 1024)),
+        )
         .route("/api/jobs/{id}", get(job_detail))
-        .route("/api/jobs/{id}/check-source", post(check_source_listing))
+        .route(
+            "/api/jobs/{id}/check-source",
+            post(check_source_listing).layer(DefaultBodyLimit::max(32 * 1024)),
+        )
         .route(
             "/api/jobs/{id}/check-application",
-            post(check_application_target),
+            post(check_application_target).layer(DefaultBodyLimit::max(32 * 1024)),
         )
         .route("/api/jobs/{id}/report", post(report_job_issue))
         .route("/api/jobs/{id}/status", post(job_status))
@@ -1222,6 +1348,10 @@ async fn get_settings(State(app): State<App>) -> ApiResult<Json<Value>> {
         let nvidia = setting(c, "nvidia_key")?.unwrap_or_default();
         let openrouter_model = setting(c, "openrouter_model")?.unwrap_or_default();
         let nvidia_model = setting(c, "nvidia_model")?.unwrap_or_default();
+        let ai_fallback_enabled = setting_enabled(setting(c, "ai_fallback_enabled")?);
+        let gemini_monthly_cap = setting(c, "gemini_monthly_cap")?
+            .and_then(|value| value.parse::<u64>().ok())
+            .unwrap_or(0);
         Ok(json!({
             "geminiKeySet":!key.trim().is_empty()||!env::var("GEMINI_API_KEY").unwrap_or_default().trim().is_empty(),
             "openrouterKeySet":!openrouter.trim().is_empty()||!env::var("OPENROUTER_API_KEY").unwrap_or_default().trim().is_empty(),
@@ -1233,7 +1363,9 @@ async fn get_settings(State(app): State<App>) -> ApiResult<Json<Value>> {
             "savedModel":saved.trim(),
             "openrouterModel":if openrouter_model.trim().is_empty(){"openai/gpt-4o-mini"}else{openrouter_model.trim()},
             "nvidiaModel":if nvidia_model.trim().is_empty(){"meta/llama-3.1-70b-instruct"}else{nvidia_model.trim()},
-            "maxAgeDays":app.max_age_days,"aiTopN":app.ai_top_n,"feedsEnabled":setting_json(c,"feeds_enabled",true)
+            "maxAgeDays":app.max_age_days,"aiTopN":app.ai_top_n,"feedsEnabled":setting_json(c,"feeds_enabled",true),
+            "aiFallbackEnabled":ai_fallback_enabled,
+            "geminiMonthlyCap":gemini_monthly_cap
         }))
     })?))
 }
@@ -1263,6 +1395,16 @@ async fn put_settings(State(app): State<App>, Json(b): Json<Value>) -> ApiResult
             }
         }
     }
+    if b.get("geminiMonthlyCap").is_some()
+        && !b["geminiMonthlyCap"]
+            .as_u64()
+            .is_some_and(|cap| cap <= 1_000_000_000)
+    {
+        return Err(ApiError(
+            StatusCode::BAD_REQUEST,
+            "Gemini monthly cap must be a whole number between 0 and 1,000,000,000.".into(),
+        ));
+    }
     db(&app, |c| {
         for (input, key, max) in [
             ("geminiKey", "gemini_key", 200),
@@ -1291,6 +1433,12 @@ async fn put_settings(State(app): State<App>, Json(b): Json<Value>) -> ApiResult
         if let Some(v) = b.get("feedsEnabled").and_then(Value::as_bool) {
             set_setting(c, "feeds_enabled", &json!(v).to_string())?;
         }
+        if let Some(v) = b.get("aiFallbackEnabled").and_then(Value::as_bool) {
+            set_setting(c, "ai_fallback_enabled", &json!(v).to_string())?;
+        }
+        if let Some(v) = b.get("geminiMonthlyCap").and_then(Value::as_u64) {
+            set_setting(c, "gemini_monthly_cap", &v.to_string())?;
+        }
         if let Some(v) = b.get("model").and_then(Value::as_str) {
             set_setting(c, "gemini_model", v.trim())?;
         }
@@ -1306,6 +1454,622 @@ async fn put_settings(State(app): State<App>, Json(b): Json<Value>) -> ApiResult
     })?;
     gemini::forget_state();
     Ok(Json(json!({"ok":true})))
+}
+
+fn json_rows(conn: &Connection, table: &str) -> rusqlite::Result<Vec<Value>> {
+    let mut statement = conn.prepare(&format!("SELECT * FROM {table}"))?;
+    let columns = statement
+        .column_names()
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+    statement
+        .query_map([], |row| {
+            let mut object = serde_json::Map::new();
+            for (index, column) in columns.iter().enumerate() {
+                let value: rusqlite::types::Value = row.get(index)?;
+                let value = match value {
+                    rusqlite::types::Value::Null | rusqlite::types::Value::Blob(_) => Value::Null,
+                    rusqlite::types::Value::Integer(value) => json!(value),
+                    rusqlite::types::Value::Real(value) => json!(value),
+                    rusqlite::types::Value::Text(value) => json!(value),
+                };
+                object.insert(column.clone(), value);
+            }
+            Ok(Value::Object(object))
+        })?
+        .collect()
+}
+
+fn backup_settings(conn: &Connection) -> rusqlite::Result<Vec<Value>> {
+    let mut settings = json_rows(conn, "settings")?;
+    settings.retain(|row| {
+        row["k"].as_str().is_some_and(|key| {
+            !secret::SECRET_KEYS.iter().any(|secret| key == *secret) && key != "ai_fallback_enabled"
+        })
+    });
+    Ok(settings)
+}
+
+async fn export_backup(State(app): State<App>) -> ApiResult<Json<Value>> {
+    let backup = db(&app, |conn| {
+        Ok(json!({
+            "settings": backup_settings(conn)?,
+            "companies": json_rows(conn, "companies")?,
+            "jobs": json_rows(conn, "jobs")?,
+            "documents": json_rows(conn, "documents")?,
+            "events": json_rows(conn, "events")?,
+            "reminders": json_rows(conn, "reminders")?,
+            "friends": json_rows(conn, "friends")?,
+            "runs": json_rows(conn, "runs")?,
+            "outbound_calls": json_rows(conn, "outbound_calls")?
+        }))
+    })?;
+    Ok(Json(json!({
+        "format": "crawlboard-backup",
+        "version": 1,
+        "createdAt": now_iso(),
+        "apiKeysExcluded": true,
+        "tables": backup
+    })))
+}
+
+fn backup_sql_value(value: &Value) -> SqlValue {
+    match value {
+        Value::Null => SqlValue::Null,
+        Value::Bool(value) => SqlValue::Integer(if *value { 1 } else { 0 }),
+        Value::Number(value) => value
+            .as_i64()
+            .map(SqlValue::Integer)
+            .or_else(|| value.as_f64().map(SqlValue::Real))
+            .unwrap_or(SqlValue::Null),
+        Value::String(value) => SqlValue::Text(value.clone()),
+        other => SqlValue::Text(other.to_string()),
+    }
+}
+
+fn insert_backup_row(
+    conn: &Connection,
+    table: &str,
+    row: &Value,
+    columns: &[&str],
+    omit_id: bool,
+) -> rusqlite::Result<usize> {
+    let fields = columns
+        .iter()
+        .copied()
+        .filter(|column| !omit_id || *column != "id")
+        .filter(|column| row.get(*column).is_some())
+        .collect::<Vec<_>>();
+    if fields.is_empty() {
+        return Ok(0);
+    }
+    let placeholders = (1..=fields.len())
+        .map(|index| format!("?{index}"))
+        .collect::<Vec<_>>()
+        .join(",");
+    let sql = format!(
+        "INSERT OR IGNORE INTO {table}({}) VALUES({placeholders})",
+        fields.join(",")
+    );
+    let values = fields
+        .iter()
+        .map(|field| backup_sql_value(&row[*field]))
+        .collect::<Vec<_>>();
+    conn.execute(&sql, rusqlite::params_from_iter(values))
+}
+
+fn backup_id_exists(conn: &Connection, table: &str, id: i64) -> rusqlite::Result<bool> {
+    let sql = format!("SELECT 1 FROM {table} WHERE id=?1");
+    conn.query_row(&sql, [id], |_| Ok(()))
+        .optional()
+        .map(|found| found.is_some())
+}
+
+fn backup_rows<'a>(tables: &'a Value, table: &str) -> &'a [Value] {
+    tables[table].as_array().map(Vec::as_slice).unwrap_or(&[])
+}
+
+async fn import_backup(
+    State(app): State<App>,
+    Json(backup): Json<Value>,
+) -> ApiResult<Json<Value>> {
+    if backup["format"] != "crawlboard-backup" || backup["version"].as_u64() != Some(1) {
+        return Err(ApiError(
+            StatusCode::BAD_REQUEST,
+            "This is not a supported Crawlboard backup.".into(),
+        ));
+    }
+    let tables = backup
+        .get("tables")
+        .filter(|tables| tables.is_object())
+        .ok_or(ApiError(
+            StatusCode::BAD_REQUEST,
+            "The backup does not contain a tables object.".into(),
+        ))?;
+    for table in [
+        "settings",
+        "companies",
+        "jobs",
+        "documents",
+        "events",
+        "reminders",
+        "friends",
+        "runs",
+        "outbound_calls",
+    ] {
+        if tables.get(table).is_some_and(|rows| !rows.is_array())
+            || tables
+                .get(table)
+                .and_then(Value::as_array)
+                .is_some_and(|rows| rows.iter().any(|row| !row.is_object()))
+        {
+            return Err(ApiError(
+                StatusCode::BAD_REQUEST,
+                format!("The backup's {table} table is malformed."),
+            ));
+        }
+    }
+    if tables.as_object().is_some_and(|tables| {
+        tables
+            .values()
+            .any(|rows| rows.as_array().is_some_and(|rows| rows.len() > 100_000))
+    }) {
+        return Err(ApiError(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "The backup contains too many rows.".into(),
+        ));
+    }
+    let mut conn = app.db.lock().map_err(|_| {
+        ApiError(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Database lock poisoned".into(),
+        )
+    })?;
+    let tx = conn.transaction().map_err(|error| {
+        eprintln!("backup restore could not start: {error}");
+        ApiError(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Could not start restore.".into(),
+        )
+    })?;
+    let mut counts = serde_json::Map::new();
+
+    let mut added = 0usize;
+    for row in backup_rows(tables, "settings") {
+        let key = row["k"].as_str().unwrap_or_default();
+        if secret::SECRET_KEYS.contains(&key) || key == "ai_fallback_enabled" {
+            continue;
+        }
+        added += insert_backup_row(&tx, "settings", row, &["k", "v"], false).map_err(|error| {
+            eprintln!("backup settings restore failed: {error}");
+            ApiError(
+                StatusCode::BAD_REQUEST,
+                "Could not restore saved settings.".into(),
+            )
+        })?;
+    }
+    counts.insert("settings".into(), json!(added));
+
+    let mut run_ids = HashMap::<i64, i64>::new();
+    added = 0;
+    for row in backup_rows(tables, "runs") {
+        let Some(old_id) = row["id"].as_i64() else {
+            continue;
+        };
+        let exists = backup_id_exists(&tx, "runs", old_id).map_err(|error| {
+            eprintln!("backup run lookup failed: {error}");
+            ApiError(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Could not inspect runs.".into(),
+            )
+        })?;
+        let changed = insert_backup_row(
+            &tx,
+            "runs",
+            row,
+            &["id", "started", "finished", "status", "stats"],
+            exists,
+        )
+        .map_err(|error| {
+            eprintln!("backup run restore failed: {error}");
+            ApiError(
+                StatusCode::BAD_REQUEST,
+                "Could not restore search history.".into(),
+            )
+        })?;
+        let actual_id = if exists {
+            tx.last_insert_rowid()
+        } else {
+            old_id
+        };
+        if changed > 0 {
+            added += changed;
+            run_ids.insert(old_id, actual_id);
+        } else if !exists {
+            run_ids.insert(old_id, old_id);
+        }
+    }
+    counts.insert("runs".into(), json!(added));
+
+    added = 0;
+    for row in backup_rows(tables, "companies") {
+        let id_exists = row["id"]
+            .as_i64()
+            .map_or(Ok(false), |id| backup_id_exists(&tx, "companies", id))
+            .map_err(|error| {
+                eprintln!("backup company lookup failed: {error}");
+                ApiError(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "Could not inspect job sources.".into(),
+                )
+            })?;
+        added += insert_backup_row(
+            &tx,
+            "companies",
+            row,
+            &[
+                "id",
+                "name",
+                "ats",
+                "token",
+                "country",
+                "active",
+                "last_status",
+                "last_checked",
+                "failure_count",
+            ],
+            id_exists,
+        )
+        .map_err(|error| {
+            eprintln!("backup company restore failed: {error}");
+            ApiError(
+                StatusCode::BAD_REQUEST,
+                "Could not restore job sources.".into(),
+            )
+        })?;
+    }
+    counts.insert("companies".into(), json!(added));
+
+    added = 0;
+    for row in backup_rows(tables, "jobs") {
+        let mut row = row.clone();
+        if let Some(run_id) = row["last_run_id"].as_i64() {
+            row["last_run_id"] = run_ids.get(&run_id).map_or(Value::Null, |id| json!(id));
+        }
+        added += insert_backup_row(
+            &tx,
+            "jobs",
+            &row,
+            &[
+                "id",
+                "source",
+                "title",
+                "employer",
+                "location",
+                "country",
+                "remote",
+                "url",
+                "apply_url",
+                "description",
+                "salary_min",
+                "salary_max",
+                "currency",
+                "posted_at",
+                "found_at",
+                "status",
+                "validation_status",
+                "validation_reasons",
+                "ghost_risk",
+                "ghost_reasons",
+                "scam_flag",
+                "sponsorship",
+                "target_list",
+                "prescore",
+                "breakdown",
+                "ai_reason",
+                "final_score",
+                "applied_at",
+                "followups_done",
+                "region",
+                "verdict",
+                "verdict_reasons",
+                "shared_by",
+                "shared_note",
+                "last_run_id",
+                "history_override",
+                "report_type",
+                "report_note",
+                "reported_at",
+                "last_link_checked_at",
+                "link_check_type",
+                "link_check_status",
+                "link_check_message",
+            ],
+            false,
+        )
+        .map_err(|error| {
+            eprintln!("backup job restore failed: {error}");
+            ApiError(
+                StatusCode::BAD_REQUEST,
+                "Could not restore saved jobs.".into(),
+            )
+        })?;
+    }
+    counts.insert("jobs".into(), json!(added));
+
+    for (table, columns) in [
+        (
+            "documents",
+            &["job_id", "kind", "content", "created_at"][..],
+        ),
+        ("reminders", &["job_id", "n", "due", "done"][..]),
+    ] {
+        added = 0;
+        for row in backup_rows(tables, table) {
+            let job_id = row["job_id"].as_str().unwrap_or_default();
+            let exists = tx
+                .query_row("SELECT 1 FROM jobs WHERE id=?1", [job_id], |_| Ok(()))
+                .optional()
+                .map_err(|error| {
+                    eprintln!("backup linked-row lookup failed: {error}");
+                    ApiError(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "Could not inspect restored jobs.".into(),
+                    )
+                })?
+                .is_some();
+            if exists {
+                added += insert_backup_row(&tx, table, row, columns, false).map_err(|error| {
+                    eprintln!("backup {table} restore failed: {error}");
+                    ApiError(
+                        StatusCode::BAD_REQUEST,
+                        format!("Could not restore {table}."),
+                    )
+                })?;
+            }
+        }
+        counts.insert(table.into(), json!(added));
+    }
+
+    added = 0;
+    for row in backup_rows(tables, "friends") {
+        let id_exists = row["id"]
+            .as_i64()
+            .map_or(Ok(false), |id| backup_id_exists(&tx, "friends", id))
+            .map_err(|error| {
+                eprintln!("backup contact lookup failed: {error}");
+                ApiError(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "Could not inspect contacts.".into(),
+                )
+            })?;
+        added += insert_backup_row(
+            &tx,
+            "friends",
+            row,
+            &["id", "name", "email", "created_at"],
+            id_exists,
+        )
+        .map_err(|error| {
+            eprintln!("backup friends restore failed: {error}");
+            ApiError(
+                StatusCode::BAD_REQUEST,
+                "Could not restore contacts.".into(),
+            )
+        })?;
+    }
+    counts.insert("friends".into(), json!(added));
+
+    added = 0;
+    for row in backup_rows(tables, "events") {
+        let mut row = row.clone();
+        if let Some(job_id) = row["job_id"].as_str() {
+            let exists = tx
+                .query_row("SELECT 1 FROM jobs WHERE id=?1", [job_id], |_| Ok(()))
+                .optional()
+                .map_err(|error| {
+                    eprintln!("backup event lookup failed: {error}");
+                    ApiError(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "Could not inspect restored jobs.".into(),
+                    )
+                })?
+                .is_some();
+            if !exists {
+                row["job_id"] = Value::Null;
+            }
+        }
+        added += insert_backup_row(
+            &tx,
+            "events",
+            &row,
+            &["id", "ts", "type", "job_id", "detail"],
+            true,
+        )
+        .map_err(|error| {
+            eprintln!("backup events restore failed: {error}");
+            ApiError(
+                StatusCode::BAD_REQUEST,
+                "Could not restore the event history.".into(),
+            )
+        })?;
+    }
+    counts.insert("events".into(), json!(added));
+
+    added = 0;
+    for row in backup_rows(tables, "outbound_calls") {
+        added += insert_backup_row(
+            &tx,
+            "outbound_calls",
+            row,
+            &[
+                "id",
+                "ts",
+                "service",
+                "task",
+                "cv_included",
+                "estimated_tokens",
+                "result",
+            ],
+            true,
+        )
+        .map_err(|error| {
+            eprintln!("backup outbound log restore failed: {error}");
+            ApiError(
+                StatusCode::BAD_REQUEST,
+                "Could not restore the outbound activity log.".into(),
+            )
+        })?;
+    }
+    counts.insert("outbound_calls".into(), json!(added));
+
+    tx.commit().map_err(|error| {
+        eprintln!("backup restore commit failed: {error}");
+        ApiError(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Could not finish restore; no data was imported.".into(),
+        )
+    })?;
+    event(&conn, "backup_restored", None, json!({"added":counts}));
+    Ok(Json(
+        json!({"ok":true,"merge":"existing records were kept","added":counts}),
+    ))
+}
+
+async fn data_health(State(app): State<App>) -> ApiResult<Json<Value>> {
+    let directory = app.data_dir.clone();
+    let id = Uuid::new_v4().simple().to_string();
+    let probe_path = directory.join(format!(".crawlboard-write-check-{id}"));
+    let saveable = match OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&probe_path)
+    {
+        Ok(mut file) => {
+            let write_ok = file.write_all(b"ok").is_ok();
+            drop(file);
+            let remove_ok = fs::remove_file(&probe_path).is_ok();
+            write_ok && remove_ok
+        }
+        Err(_) => false,
+    };
+    let storage_path = directory
+        .canonicalize()
+        .unwrap_or_else(|_| directory.clone())
+        .to_string_lossy()
+        .to_string();
+    let one_drive = storage_path.to_ascii_lowercase().contains("onedrive")
+        || env::vars_os().any(|(key, value)| {
+            let key = key.to_string_lossy();
+            let value = value.to_string_lossy();
+            key.to_ascii_lowercase().starts_with("onedrive")
+                && !value.trim().is_empty()
+                && storage_path
+                    .to_ascii_lowercase()
+                    .contains(&value.to_ascii_lowercase())
+        });
+    Ok(Json(json!({
+        "dataDirectory":storage_path,
+        "databasePath":app.db_path.to_string_lossy(),
+        "saveable":saveable,
+        "oneDrive":one_drive
+    })))
+}
+
+async fn wipe_data(State(app): State<App>) -> ApiResult<Json<Value>> {
+    let mut run = app.run.lock().map_err(|_| {
+        ApiError(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Could not check the current search state.".into(),
+        )
+    })?;
+    if run.running {
+        return Err(ApiError(
+            StatusCode::CONFLICT,
+            "Stop the active search before erasing local data.".into(),
+        ));
+    }
+    db(&app, |conn| {
+        conn.execute_batch("BEGIN IMMEDIATE")?;
+        if let Err(error) = conn.execute_batch(
+            "DELETE FROM settings;
+             DELETE FROM companies;
+             DELETE FROM jobs;
+             DELETE FROM documents;
+             DELETE FROM events;
+             DELETE FROM reminders;
+             DELETE FROM friends;
+             DELETE FROM runs;
+             DELETE FROM outbound_calls;
+             DELETE FROM sqlite_sequence WHERE name IN ('companies','events','friends','runs','outbound_calls');",
+        ) {
+            let _ = conn.execute_batch("ROLLBACK");
+            return Err(error);
+        }
+        if let Err(error) = conn.execute_batch("COMMIT") {
+            let _ = conn.execute_batch("ROLLBACK");
+            return Err(error);
+        }
+        Ok(())
+    })?;
+    let log_path = app.data_dir.join("logs").join("events.jsonl");
+    if let Err(error) = fs::remove_file(log_path)
+        && error.kind() != std::io::ErrorKind::NotFound
+    {
+        eprintln!("database was erased but the JSONL activity log could not be removed: {error}");
+        return Err(ApiError(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Database data was erased, but the JSONL activity log could not be removed.".into(),
+        ));
+    }
+    *run = RunState::default();
+    gemini::forget_state();
+    Ok(Json(json!({"ok":true})))
+}
+
+async fn outbound_history(State(app): State<App>) -> ApiResult<Json<Value>> {
+    Ok(Json(db(&app, |conn| {
+        let mut statement = conn.prepare(
+            "SELECT id,ts,service,task,cv_included,estimated_tokens,result FROM outbound_calls ORDER BY id DESC LIMIT 200",
+        )?;
+        let rows = statement
+            .query_map([], |row| {
+                Ok(json!({
+                    "id":row.get::<_,i64>(0)?,
+                    "time":row.get::<_,String>(1)?,
+                    "service":row.get::<_,String>(2)?,
+                    "task":row.get::<_,String>(3)?,
+                    "cvIncluded":row.get::<_,i64>(4)? != 0,
+                    "estimatedTokens":row.get::<_,i64>(5)?,
+                    "result":row.get::<_,String>(6)?
+                }))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(json!({"calls":rows}))
+    })?))
+}
+
+fn gemini_usage_values(conn: &Connection) -> rusqlite::Result<(i64, i64)> {
+    let month = clock::today().chars().take(7).collect::<String>();
+    let used = conn.query_row(
+        "SELECT COALESCE(SUM(estimated_tokens),0) FROM outbound_calls WHERE service='Gemini' AND substr(ts,1,7)=?1",
+        [&month],
+        |row| row.get(0),
+    )?;
+    let cap = setting(conn, "gemini_monthly_cap")?
+        .and_then(|value| value.parse::<i64>().ok())
+        .unwrap_or(0)
+        .max(0);
+    Ok((used, cap))
+}
+
+async fn ai_usage(State(app): State<App>) -> ApiResult<Json<Value>> {
+    Ok(Json(db(&app, |conn| {
+        let (used, cap) = gemini_usage_values(conn)?;
+        Ok(
+            json!({"provider":"Gemini","usedEstimatedTokens":used,"monthlyCap":cap,"month":clock::today().chars().take(7).collect::<String>(),"authoritative":false}),
+        )
+    })?))
 }
 
 async fn gemini_models(State(app): State<App>) -> ApiResult<Json<Value>> {
@@ -1334,7 +2098,15 @@ async fn gemini_models(State(app): State<App>) -> ApiResult<Json<Value>> {
     }))
 }
 async fn gemini_test(State(app): State<App>) -> ApiResult<Json<Value>> {
-    match generate(&app, "Reply with the single word OK.", false).await {
+    match generate(
+        &app,
+        "Reply with the single word OK.",
+        false,
+        "AI connectivity test",
+        false,
+    )
+    .await
+    {
         Ok(_) => {
             let used = gemini::last_used();
             let message = if used.starts_with("OpenRouter:") || used.starts_with("NVIDIA:") {
@@ -1382,8 +2154,14 @@ fn current_model(app: &App) -> String {
         "gemini-3.8-flash".into()
     }
 }
-async fn generate(app: &App, prompt: &str, json_mode: bool) -> Result<String, String> {
-    gemini::generate(app, prompt, json_mode).await
+async fn generate(
+    app: &App,
+    prompt: &str,
+    json_mode: bool,
+    task: &str,
+    cv_included: bool,
+) -> Result<String, String> {
+    gemini::generate(app, prompt, json_mode, task, cv_included).await
 }
 
 const PLACE_COUNTRIES: &[&str] = &[
@@ -1488,8 +2266,8 @@ fn careers_ref(input: &str) -> Option<(String, String)> {
 }
 async fn companies(State(app): State<App>) -> ApiResult<Json<Value>> {
     Ok(Json(db(&app, |c| {
-        let mut s=c.prepare("SELECT id,name,ats,token,country,active,last_status,last_checked FROM companies ORDER BY name")?;
-        Ok(Value::Array(s.query_map([],|r|Ok(json!({"id":r.get::<_,i64>(0)?,"name":r.get::<_,String>(1)?,"ats":r.get::<_,String>(2)?,"token":r.get::<_,String>(3)?,"country":r.get::<_,String>(4)?,"active":r.get::<_,i64>(5)?,"last_status":r.get::<_,String>(6)?,"last_checked":r.get::<_,Option<String>>(7)?})))?.collect::<rusqlite::Result<Vec<_>>>()?))
+        let mut s=c.prepare("SELECT id,name,ats,token,country,active,last_status,last_checked,failure_count FROM companies ORDER BY name")?;
+        Ok(Value::Array(s.query_map([],|r|Ok(json!({"id":r.get::<_,i64>(0)?,"name":r.get::<_,String>(1)?,"ats":r.get::<_,String>(2)?,"token":r.get::<_,String>(3)?,"country":r.get::<_,String>(4)?,"active":r.get::<_,i64>(5)?,"last_status":r.get::<_,String>(6)?,"last_checked":r.get::<_,Option<String>>(7)?,"failure_count":r.get::<_,i64>(8)?})))?.collect::<rusqlite::Result<Vec<_>>>()?))
     })?))
 }
 #[derive(Deserialize)]
@@ -1644,6 +2422,13 @@ async fn toggle_company(State(app): State<App>, Path(id): Path<i64>) -> ApiResul
     })?;
     Ok(Json(json!({"ok":true})))
 }
+fn record_company_check(conn: &Connection, id: i64, status: &str) -> rusqlite::Result<()> {
+    conn.execute(
+        "UPDATE companies SET last_status=?1,last_checked=?2,failure_count=CASE WHEN ?1='ok' THEN 0 ELSE failure_count+1 END WHERE id=?3",
+        params![status, now_iso(), id],
+    )?;
+    Ok(())
+}
 async fn test_companies(State(app): State<App>) -> ApiResult<Json<Value>> {
     let rows = db(&app, |c| {
         let mut s = c.prepare("SELECT id,name,ats,token FROM companies WHERE active=1")?;
@@ -1661,13 +2446,7 @@ async fn test_companies(State(app): State<App>) -> ApiResult<Json<Value>> {
     let mut ok = 0;
     for (id, name, ats, token) in &rows {
         let (status, _) = scan_board(&app, name, ats, token, "").await;
-        db(&app, |c| {
-            c.execute(
-                "UPDATE companies SET last_status=?1,last_checked=?2 WHERE id=?3",
-                params![status, now_iso(), id],
-            )?;
-            Ok(())
-        })?;
+        db(&app, |c| record_company_check(c, *id, &status))?;
         *by.entry(status.clone()).or_default() += 1;
         if status == "ok" {
             ok += 1;
@@ -1696,7 +2475,7 @@ fn job_list(
     );
     let mut args = vec![SqlValue::Integer(latest_run)];
     if history {
-        sql.push_str(" AND history_override=0 AND (status='expired' OR (found_at<? AND status NOT IN ('applied','interview','offer')))");
+        sql.push_str(" AND history_override=0 AND (status='expired' OR (found_at<? AND status NOT IN ('shortlisted','applied','interview','offer')))");
         args.push(SqlValue::Text(age_cutoff.to_owned()));
     } else {
         let status = q.status.as_deref().unwrap_or("active");
@@ -1715,7 +2494,7 @@ fn job_list(
                 " AND status NOT IN ('expired','skipped','rejected','no_response','other_region','close_match')",
             ),
         }
-        sql.push_str(" AND status<>'expired' AND (history_override=1 OR found_at>=? OR status IN ('applied','interview','offer'))");
+        sql.push_str(        " AND status<>'expired' AND (history_override=1 OR found_at>=? OR status IN ('shortlisted','applied','interview','offer'))");
         args.push(SqlValue::Text(age_cutoff.to_owned()));
     }
     if let Some(term) = q.q.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
@@ -1737,7 +2516,7 @@ fn job_list(
             selected_regions.iter().map(String::as_str).collect()
         };
         if !regions.is_empty() {
-            sql.push_str(" AND (");
+            sql.push_str(" AND (source='manual' OR ");
             for (index, region) in regions.iter().enumerate() {
                 if index > 0 {
                     sql.push_str(" OR ");
@@ -1881,7 +2660,7 @@ async fn bring_back_job(State(app): State<App>, Path(id): Path<String>) -> ApiRe
 
 fn restore_history_job(conn: &Connection, id: &str, cutoff: &str) -> rusqlite::Result<usize> {
     conn.execute(
-        "UPDATE jobs SET history_override=1,status=CASE WHEN status IN ('expired','skipped','rejected','no_response','other_region','close_match') THEN 'new' ELSE status END WHERE id=?1 AND history_override=0 AND (status='expired' OR (found_at<?2 AND status NOT IN ('applied','interview','offer')))",
+        "UPDATE jobs SET history_override=1,status=CASE WHEN status IN ('expired','skipped','rejected','no_response','other_region','close_match') THEN 'new' ELSE status END WHERE id=?1 AND history_override=0 AND (status='expired' OR (found_at<?2 AND status NOT IN ('shortlisted','applied','interview','offer')))",
         params![id, cutoff],
     )
 }
@@ -2425,7 +3204,115 @@ fn insert_manual(app: &App, b: ManualJob) -> ApiResult<String> {
     Ok(id)
 }
 async fn add_manual(State(app): State<App>, Json(b): Json<ManualJob>) -> ApiResult<Json<Value>> {
-    Ok(Json(json!({"id":insert_manual(&app,b)?})))
+    let id = insert_manual(&app, b)?;
+    let scoring = score_manual_job(&app, &id).await;
+    Ok(Json(json!({
+        "id":id,
+        "scored":scoring.is_ok(),
+        "score":scoring.as_ref().ok(),
+        "message":scoring.err()
+    })))
+}
+
+async fn score_manual_job(app: &App, id: &str) -> Result<i64, String> {
+    if !gemini::has_any_provider(app) {
+        return Err(
+            "Job saved, but AI scoring is unavailable: add an AI provider in Settings.".into(),
+        );
+    }
+    let profile = current_profile(app).map_err(|error| error.1)?;
+    let cv = profile["cvText"].as_str().unwrap_or_default();
+    if cv.trim().is_empty() {
+        return Err("Job saved, but AI scoring needs a CV in Profile.".into());
+    }
+    let job = db(app, |conn| {
+        conn.query_row(
+            "SELECT title,employer,location,country,remote,description FROM jobs WHERE id=?1",
+            [id],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, i64>(4)? != 0,
+                    row.get::<_, String>(5)?,
+                ))
+            },
+        )
+    })
+    .map_err(|error| error.1)?;
+    let (title, employer, location, country, remote, description) = job;
+    let selected = db(app, |conn| {
+        Ok(setting_json::<Vec<String>>(conn, "regions", vec![]))
+    })
+    .map_err(|error| error.1)?;
+    let title_score = title_score(&title, &profile);
+    let (location_score, _, _) = location_score(&location, &country, remote, &profile, &selected);
+    let target = match_target_employer(&employer, &location);
+    let employer_score = if target.is_some() { 100 } else { 50 };
+    let salary_score = 50;
+    let breakdown = json!({
+        "skills":null,
+        "title":title_score,
+        "location":location_score,
+        "employer":employer_score,
+        "salary":salary_score
+    });
+    let quick_score = ((title_score as f64 * 0.20
+        + location_score as f64 * 0.15
+        + employer_score as f64 * 0.10
+        + salary_score as f64 * 0.10)
+        / 0.55)
+        .round();
+    db(app, |conn| {
+        conn.execute(
+            "UPDATE jobs SET prescore=?1,final_score=?1,breakdown=?2 WHERE id=?3",
+            params![quick_score, breakdown.to_string(), id],
+        )?;
+        Ok(())
+    })
+    .map_err(|error| error.1)?;
+    let prompt = format!(
+        "Compare this job against the candidate CV. Return JSON with skills (0 to 100), reason, gaps (array). Do not invent experience.\nCV: {cv}\nJob: {title} at {employer}\nDescription: {description}"
+    );
+    let output = generate(app, &prompt, true, "Pasted-job scoring", true).await?;
+    let fit = parse_json_loose(&output)
+        .ok_or_else(|| "Job saved, but the AI returned invalid scoring data.".to_owned())?;
+    let skills = fit["skills"].as_f64().unwrap_or(0.0).clamp(0.0, 100.0);
+    let final_score = (skills * 0.45
+        + title_score as f64 * 0.20
+        + location_score as f64 * 0.15
+        + employer_score as f64 * 0.10
+        + salary_score as f64 * 0.10)
+        .round();
+    let gaps = fit["gaps"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect::<Vec<_>>()
+        .join("; ");
+    let reason = format!(
+        "{}{}",
+        fit["reason"].as_str().unwrap_or(""),
+        if gaps.is_empty() {
+            String::new()
+        } else {
+            format!(" Gaps: {gaps}.")
+        }
+    );
+    let mut breakdown = breakdown;
+    breakdown["skills"] = json!(skills);
+    db(app, |conn| {
+        conn.execute(
+            "UPDATE jobs SET breakdown=?1,ai_reason=?2,final_score=?3 WHERE id=?4",
+            params![breakdown.to_string(), reason, final_score, id],
+        )?;
+        Ok(())
+    })
+    .map_err(|error| error.1)?;
+    Ok(final_score as i64)
 }
 
 fn private_ip(ip: std::net::IpAddr) -> bool {
@@ -2481,7 +3368,22 @@ async fn read_capped(
     }
 }
 
-async fn safe_page(raw: &str) -> Result<(u16, String, String), String> {
+async fn safe_page(app: &App, raw: &str, task: &str) -> Result<(u16, String, String), String> {
+    let service = Url::parse(raw)
+        .ok()
+        .and_then(|url| url.host_str().map(str::to_owned))
+        .unwrap_or_else(|| "invalid URL".into());
+    let audit_id = outbound_start(app, &service, task, false, 0)?;
+    let result = safe_page_inner(raw).await;
+    outbound_finish(
+        app,
+        audit_id,
+        if result.is_ok() { "success" } else { "failed" },
+    )?;
+    result
+}
+
+async fn safe_page_inner(raw: &str) -> Result<(u16, String, String), String> {
     let mut url = Url::parse(raw).map_err(|_| "Invalid URL.".to_string())?;
     for _ in 0..5 {
         if !["http", "https"].contains(&url.scheme())
@@ -2702,7 +3604,7 @@ async fn add_from_link(State(app): State<App>, Json(b): Json<LinkIn>) -> ApiResu
                 ),
             ));
         }
-        let (status, _, page) = safe_page(&url)
+        let (status, _, page) = safe_page(&app, &url, "Pasted-job page fetch")
             .await
             .map_err(|e| ApiError(StatusCode::UNPROCESSABLE_ENTITY, e))?;
         if status != 200 {
@@ -2720,7 +3622,7 @@ async fn add_from_link(State(app): State<App>, Json(b): Json<LinkIn>) -> ApiResu
         "Extract the job posting from this page text. Reply as JSON: {{\"title\": string, \"employer\": string, \"location\": string, \"remote\": boolean, \"description\": string}}. Use empty strings when unknown; never invent facts.\n\nPAGE TEXT:\n{}",
         text.chars().take(14000).collect::<String>()
     );
-    let output = generate(&app, &prompt, true)
+    let output = generate(&app, &prompt, true, "Pasted-job extraction", false)
         .await
         .map_err(|e| ApiError(StatusCode::BAD_REQUEST, e))?;
     let parsed = parse_json_loose(&output).ok_or(ApiError(
@@ -2751,7 +3653,14 @@ async fn add_from_link(State(app): State<App>, Json(b): Json<LinkIn>) -> ApiResu
         shared_by: b.shared_by,
         shared_note: b.shared_note,
     };
-    Ok(Json(json!({"id":insert_manual(&app,job)?})))
+    let id = insert_manual(&app, job)?;
+    let scoring = score_manual_job(&app, &id).await;
+    Ok(Json(json!({
+        "id":id,
+        "scored":scoring.is_ok(),
+        "score":scoring.as_ref().ok(),
+        "message":scoring.err()
+    })))
 }
 fn parse_json_loose(s: &str) -> Option<Value> {
     if let Ok(v) = serde_json::from_str::<Value>(s) {
@@ -2855,7 +3764,7 @@ async fn check_source_listing(
         record_link_check(&app, &id, "source", "unavailable", &message)?;
         return Ok(Json(json!({"available":false,"message":message})));
     }
-    let (status, final_url, page) = match safe_page(&url).await {
+    let (status, final_url, page) = match safe_page(&app, &url, "Job listing check").await {
         Ok(page) => page,
         Err(error) => {
             let message = format!("Could not safely verify the source listing: {error}");
@@ -2931,7 +3840,7 @@ async fn check_application_target(
         record_link_check(&app, &id, "application", "unavailable", &message)?;
         return Ok(Json(json!({"available":false,"message":message})));
     }
-    let (status, final_url, page) = match safe_page(&url).await {
+    let (status, final_url, page) = match safe_page(&app, &url, "Application link check").await {
         Ok(page) => page,
         Err(error) => {
             let message = format!("Could not safely verify the application page: {error}");
@@ -3347,9 +4256,19 @@ async fn job_kit(
         ),
         _ => return Err(ApiError(StatusCode::BAD_REQUEST, "Unknown document".into())),
     };
-    let content = generate(&app, &prompt, json_mode)
-        .await
-        .map_err(|e| ApiError(StatusCode::BAD_REQUEST, e))?;
+    let cv_included = matches!(
+        kind.as_str(),
+        "cover_letter" | "tailored_cv" | "interview_prep" | "answers"
+    );
+    let content = generate(
+        &app,
+        &prompt,
+        json_mode,
+        "Job document generation",
+        cv_included,
+    )
+    .await
+    .map_err(|e| ApiError(StatusCode::BAD_REQUEST, e))?;
     let content = if json_mode {
         parse_json_loose(&content)
             .map(|v| v.to_string())
@@ -3408,7 +4327,7 @@ async fn followup(
             "Write a polite, concise follow-up email number {} after applying. Return JSON with subject and body. Never claim facts not provided. Candidate: {}. Role: {} at {}. Job URL: {}",
             n, p["name"], job["title"], job["employer"], job["url"]
         );
-        let out = generate(&app, &prompt, true)
+        let out = generate(&app, &prompt, true, "Follow-up draft", false)
             .await
             .map_err(|e| ApiError(StatusCode::BAD_REQUEST, e))?;
         let d = parse_json_loose(&out).ok_or(ApiError(
@@ -3581,7 +4500,7 @@ async fn export_events(State(app): State<App>) -> ApiResult<Response> {
 async fn cleanup_preview(State(app): State<App>) -> ApiResult<Json<Value>> {
     let cut = clock::iso_in_days(-app.max_age_days);
     Ok(Json(db(&app, |c| {
-        let expire:i64=c.query_row("SELECT COUNT(*) FROM jobs WHERE status IN ('new','shortlisted','other_region','close_match') AND ((posted_at IS NOT NULL AND posted_at<?1) OR found_at<?1)",[&cut],|r|r.get(0))?;
+        let expire:i64=c.query_row("SELECT COUNT(*) FROM jobs WHERE history_override=0 AND status IN ('new','other_region','close_match') AND ((posted_at IS NOT NULL AND posted_at<?1) OR found_at<?1)",[&cut],|r|r.get(0))?;
         Ok(json!({"toExpire":expire,"toDelete":0}))
     })?))
 }
@@ -3597,7 +4516,7 @@ async fn cleanup(State(app): State<App>) -> ApiResult<Json<Value>> {
 fn expire_old_jobs(conn: &Connection, max_age_days: i64) -> rusqlite::Result<usize> {
     let cutoff = clock::iso_in_days(-max_age_days);
     conn.execute(
-        "UPDATE jobs SET status='expired' WHERE status IN ('new','shortlisted','other_region','close_match') AND ((posted_at IS NOT NULL AND posted_at<?1) OR found_at<?1)",
+        "UPDATE jobs SET status='expired' WHERE history_override=0 AND status IN ('new','other_region','close_match') AND ((posted_at IS NOT NULL AND posted_at<?1) OR found_at<?1)",
         [&cutoff],
     )
 }
@@ -3638,22 +4557,43 @@ fn remote_text(s: &str) -> bool {
         .is_match(s)
 }
 async fn api_json(app: &App, url: &str) -> Result<(u16, Value), String> {
-    let res = timeout(
-        StdDuration::from_secs(12),
-        app.http
-            .get(url)
-            .header("accept", "application/json")
-            .send(),
-    )
-    .await
-    .map_err(|_| "Request timed out".to_string())?
-    .map_err(|e| e.without_url().to_string())?;
-    let status = res.status().as_u16();
-    let (body, cut) = read_capped(res, API_MAX_BYTES, StdDuration::from_secs(12)).await?;
-    if cut {
-        return Ok((status, Value::Null));
+    let service = Url::parse(url)
+        .ok()
+        .and_then(|url| url.host_str().map(str::to_owned))
+        .unwrap_or_else(|| "job source".into());
+    let audit_id = outbound_start(app, &service, "Job-source fetch", false, 0)?;
+    let result = async {
+        let res = timeout(
+            StdDuration::from_secs(12),
+            app.http
+                .get(url)
+                .header("accept", "application/json")
+                .send(),
+        )
+        .await
+        .map_err(|_| "Request timed out".to_string())?
+        .map_err(|e| e.without_url().to_string())?;
+        let status = res.status().as_u16();
+        let (body, cut) = read_capped(res, API_MAX_BYTES, StdDuration::from_secs(12)).await?;
+        if cut {
+            return Ok((status, Value::Null));
+        }
+        Ok((status, serde_json::from_slice(&body).unwrap_or(Value::Null)))
     }
-    Ok((status, serde_json::from_slice(&body).unwrap_or(Value::Null)))
+    .await;
+    outbound_finish(
+        app,
+        audit_id,
+        if result
+            .as_ref()
+            .is_ok_and(|(status, _)| (200..400).contains(status))
+        {
+            "success"
+        } else {
+            "failed"
+        },
+    )?;
+    result
 }
 async fn scan_board(
     app: &App,
@@ -3945,15 +4885,43 @@ async fn fetch_feeds(app: &App, titles: &[String]) -> Vec<RawJob> {
             }
         }
     }
-    if let Ok(resp) = timeout(
+    let audit_id = match outbound_start(app, "weworkremotely.com", "Remote job feed", false, 0) {
+        Ok(id) => id,
+        Err(error) => {
+            eprintln!("{error}");
+            update_run(
+                app,
+                "scan",
+                "Skipped We Work Remotely because outbound activity could not be recorded".into(),
+                "",
+                0,
+            );
+            return out;
+        }
+    };
+    let feed_response = timeout(
         StdDuration::from_secs(10),
         app.http
             .get("https://weworkremotely.com/remote-jobs.rss")
             .header("accept", "application/rss+xml,application/xml,text/xml")
             .send(),
     )
-    .await
-        && let Ok(r) = resp
+    .await;
+    if let Err(error) = outbound_finish(
+        app,
+        audit_id,
+        if feed_response
+            .as_ref()
+            .is_ok_and(|response| response.is_ok())
+        {
+            "success"
+        } else {
+            "failed"
+        },
+    ) {
+        eprintln!("{error}");
+    }
+    if let Ok(Ok(r)) = feed_response
         && let Ok((raw, _)) = read_capped(r, API_MAX_BYTES, StdDuration::from_secs(10)).await
     {
         let xml = String::from_utf8_lossy(&raw).into_owned();
@@ -4068,23 +5036,26 @@ async fn run_pipeline(app: App) {
         0,
     );
     let companies = db(&app, |c| {
-        let mut s = c.prepare("SELECT name,ats,token,country FROM companies WHERE active=1")?;
+        let mut s = c.prepare("SELECT id,name,ats,token,country FROM companies WHERE active=1")?;
         s.query_map([], |r| {
             Ok((
-                r.get::<_, String>(0)?,
+                r.get::<_, i64>(0)?,
                 r.get::<_, String>(1)?,
                 r.get::<_, String>(2)?,
                 r.get::<_, String>(3)?,
+                r.get::<_, String>(4)?,
             ))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()
     })
     .unwrap_or_default();
     let mut raw = Vec::new();
-    for (name, ats, token, country) in companies {
+    for (id, name, ats, token, country) in companies {
         let (status, jobs) = scan_board(&app, &name, &ats, &token, &country).await;
         if let Ok(c) = app.db.lock() {
-            let _=c.execute("UPDATE companies SET last_status=?1,last_checked=?2 WHERE name=?3 AND ats=?4 AND token=?5",params![status,now_iso(),name,ats,token]);
+            if let Err(error) = record_company_check(&c, id, &status) {
+                eprintln!("could not record job-board health: {error}");
+            }
         }
         update_run(
             &app,
@@ -4496,7 +5467,7 @@ async fn run_pipeline(app: App) {
                 "Compare this job against the candidate CV. Return JSON with skills (0 to 100), reason, gaps (array). Do not invent experience.\nCV: {}\nJob: {title} at {employer}\nDescription: {}",
                 p["cvText"], description
             );
-            let answer = generate(&app, &prompt, true).await;
+            let answer = generate(&app, &prompt, true, "Job match scoring", true).await;
             if let Err(e) = &answer {
                 failed += 1;
                 in_a_row += 1;
@@ -4684,12 +5655,176 @@ mod tests {
             cred_hash: [0; 32],
             guard: Arc::new(security::Guard::default()),
             data_dir: PathBuf::new(),
+            db_path: PathBuf::new(),
             run: Arc::new(Mutex::new(RunState::default())),
             version: env!("CARGO_PKG_VERSION"),
             max_age_days: 30,
             ai_top_n: 10,
             gemini_model: String::new(),
             cancel: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    #[test]
+    fn ai_fallback_requires_an_explicit_true_setting() {
+        assert!(!setting_enabled(None));
+        assert!(!setting_enabled(Some("false".into())));
+        assert!(!setting_enabled(Some("1".into())));
+        assert!(setting_enabled(Some("true".into())));
+    }
+
+    #[tokio::test]
+    async fn backup_omits_api_keys_and_restores_missing_rows_only() {
+        let source_path = temp_db_path();
+        let source_conn = init_db(&source_path).unwrap();
+        source_conn
+            .execute(
+                "INSERT INTO settings(k,v) VALUES('profile','source-profile'),('gemini_key','source-secret'),('feeds_enabled','true'),('ai_fallback_enabled','true')",
+                [],
+            )
+            .unwrap();
+        source_conn
+            .execute(
+                "INSERT INTO jobs(id,source,title,employer,url,found_at) VALUES('shared','manual','Backup title','Source company','','2026-12-01'),('new','manual','New title','New company','','2026-12-02')",
+                [],
+            )
+            .unwrap();
+        let source_app = test_app(source_conn);
+        let Json(backup) = export_backup(State(source_app.clone())).await.unwrap();
+        assert!(backup["apiKeysExcluded"].as_bool().unwrap());
+        assert!(
+            backup["tables"]["settings"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|row| row["k"] != "gemini_key" && row["k"] != "ai_fallback_enabled")
+        );
+        assert!(!backup.to_string().contains("source-secret"));
+
+        let destination_path = temp_db_path();
+        let destination_conn = init_db(&destination_path).unwrap();
+        destination_conn
+            .execute(
+                "INSERT INTO settings(k,v) VALUES('profile','local-profile'),('gemini_key','local-secret')",
+                [],
+            )
+            .unwrap();
+        destination_conn
+            .execute(
+                "INSERT INTO jobs(id,source,title,employer,url,found_at) VALUES('shared','manual','Local title','Local company','','2026-12-03')",
+                [],
+            )
+            .unwrap();
+        let destination_app = test_app(destination_conn);
+        let Json(result) = import_backup(State(destination_app.clone()), Json(backup.clone()))
+            .await
+            .unwrap();
+        assert_eq!(result["added"]["jobs"], 1);
+        let conn = destination_app.db.lock().unwrap();
+        let profile: String = conn
+            .query_row("SELECT v FROM settings WHERE k='profile'", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        let api_key: String = conn
+            .query_row("SELECT v FROM settings WHERE k='gemini_key'", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        let new_title: String = conn
+            .query_row("SELECT title FROM jobs WHERE id='new'", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        let shared_title: String = conn
+            .query_row("SELECT title FROM jobs WHERE id='shared'", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(profile, "local-profile");
+        assert_eq!(api_key, "local-secret");
+        assert_eq!(new_title, "New title");
+        assert_eq!(shared_title, "Local title");
+        assert_eq!(
+            conn.query_row(
+                "SELECT v FROM settings WHERE k='feeds_enabled'",
+                [],
+                |row| row.get::<_, String>(0)
+            )
+            .unwrap(),
+            "true"
+        );
+        drop(conn);
+        drop(source_app);
+        drop(destination_app);
+        for path in [&source_path, &destination_path] {
+            for suffix in ["", "-wal", "-shm"] {
+                let _ = fs::remove_file(format!("{}{suffix}", path.display()));
+            }
+        }
+    }
+
+    #[test]
+    fn gemini_monthly_cap_uses_local_estimated_tokens() {
+        let path = temp_db_path();
+        let conn = init_db(&path).unwrap();
+        set_setting(&conn, "gemini_monthly_cap", "100").unwrap();
+        conn.execute(
+            "INSERT INTO outbound_calls(ts,service,task,estimated_tokens,result) VALUES(?1,'Gemini','prior task',50,'success')",
+            [format!("{}T12:00:00Z", clock::today())],
+        )
+        .unwrap();
+        let app = test_app(conn);
+        assert_eq!(
+            gemini_usage_values(&app.db.lock().unwrap()).unwrap(),
+            (50, 100)
+        );
+        assert!(gemini_outbound_start(&app, "test", true, 51).is_err());
+        let id = gemini_outbound_start(&app, "test", true, 50).unwrap();
+        outbound_finish(&app, id, "success").unwrap();
+        assert_eq!(
+            gemini_usage_values(&app.db.lock().unwrap()).unwrap(),
+            (100, 100)
+        );
+        drop(app);
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = fs::remove_file(format!("{}{suffix}", path.display()));
+        }
+    }
+
+    #[test]
+    fn successful_company_check_resets_consecutive_failures() {
+        let path = temp_db_path();
+        let conn = init_db(&path).unwrap();
+        conn.execute(
+            "INSERT INTO companies(name,ats,token) VALUES('Test board','greenhouse','test')",
+            [],
+        )
+        .unwrap();
+        let id = conn.last_insert_rowid();
+        for _ in 0..3 {
+            record_company_check(&conn, id, "busy").unwrap();
+        }
+        let failures: i64 = conn
+            .query_row(
+                "SELECT failure_count FROM companies WHERE id=?1",
+                [id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(failures, 3);
+        record_company_check(&conn, id, "ok").unwrap();
+        let failures: i64 = conn
+            .query_row(
+                "SELECT failure_count FROM companies WHERE id=?1",
+                [id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(failures, 0);
+        drop(conn);
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = fs::remove_file(format!("{}{suffix}", path.display()));
         }
     }
 
@@ -5186,6 +6321,20 @@ mod tests {
             Some(1),
             true,
         );
+        conn.execute(
+            "INSERT INTO jobs(id,source,title,employer,url,found_at,status,region) VALUES('manual-paste','manual','Saved role','Employer','','2026-12-03T00:00:00Z','shortlisted','')",
+            [],
+        )
+        .unwrap();
+        expire_old_jobs(&conn, 30).unwrap();
+        let brought_back_status: String = conn
+            .query_row(
+                "SELECT status FROM jobs WHERE id='brought-back'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(brought_back_status, "new");
 
         let query = JobQuery {
             status: Some(String::new()),
@@ -5214,7 +6363,8 @@ mod tests {
                 "new-low",
                 "old-high",
                 "applied-old",
-                "brought-back"
+                "brought-back",
+                "manual-paste"
             ]
         );
         assert!(rows[0]["newThisSearch"].as_bool().unwrap());
@@ -5352,10 +6502,29 @@ mod tests {
             .iter()
             .map(|job| job["id"].as_str().unwrap())
             .collect::<Vec<_>>();
-        assert_eq!(ids, ["aged-shortlisted", "expired-recent"]);
+        assert_eq!(ids, ["expired-recent"]);
+        let active_rows = job_list(
+            &conn,
+            &JobQuery {
+                status: Some("active".into()),
+                ..query.clone()
+            },
+            &[],
+            0,
+            false,
+            "2026-11-20T00:00:00Z",
+        )
+        .unwrap();
+        assert!(
+            active_rows
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|job| job["id"] == "aged-shortlisted")
+        );
         assert_eq!(
             restore_history_job(&conn, "aged-shortlisted", "2026-11-20T00:00:00Z").unwrap(),
-            1
+            0
         );
         let restored: (String, i64) = conn
             .query_row(
@@ -5364,7 +6533,7 @@ mod tests {
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .unwrap();
-        assert_eq!(restored, ("shortlisted".into(), 1));
+        assert_eq!(restored, ("shortlisted".into(), 0));
         let document: String = conn
             .query_row(
                 "SELECT content FROM documents WHERE job_id='aged-shortlisted' AND kind='cover_letter'",
@@ -5402,7 +6571,7 @@ mod tests {
         let conn = init_db(&path).unwrap();
         add_test_job(
             &conn,
-            "old",
+            "old-shortlisted",
             "shortlisted",
             "2026-01-01T00:00:00Z",
             80,
@@ -5411,19 +6580,35 @@ mod tests {
             false,
         );
         conn.execute(
-            "INSERT INTO documents(job_id,kind,content,created_at) VALUES('old','cover_letter','saved','2026-01-01')",
+            "INSERT INTO documents(job_id,kind,content,created_at) VALUES('old-shortlisted','cover_letter','saved','2026-01-01')",
             [],
         )
         .unwrap();
+        add_test_job(
+            &conn,
+            "old-new",
+            "new",
+            "2026-01-01T00:00:00Z",
+            70,
+            "gcc",
+            None,
+            false,
+        );
         assert_eq!(expire_old_jobs(&conn, 30).unwrap(), 1);
         let row: (String, i64) = conn
             .query_row(
-                "SELECT status,(SELECT COUNT(*) FROM documents WHERE job_id='old') FROM jobs WHERE id='old'",
+                "SELECT status,(SELECT COUNT(*) FROM documents WHERE job_id='old-shortlisted') FROM jobs WHERE id='old-shortlisted'",
                 [],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .unwrap();
-        assert_eq!(row, ("expired".into(), 1));
+        assert_eq!(row, ("shortlisted".into(), 1));
+        let expired: String = conn
+            .query_row("SELECT status FROM jobs WHERE id='old-new'", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(expired, "expired");
 
         drop(conn);
         for ext in ["", "-wal", "-shm"] {

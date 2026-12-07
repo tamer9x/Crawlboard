@@ -1,4 +1,4 @@
-# Crawlboard v0.6.1 — setup and user guide
+# Crawlboard v0.7.1 — setup and user guide
 
 A practical guide for setting up Crawlboard and using it to organize a job
 search. Crawlboard helps find and review roles, track applications, and prepare
@@ -21,7 +21,7 @@ Crawlboard does not submit applications or send email.
 ## First-time setup on Windows
 
 1. Install and start [Docker Desktop](https://www.docker.com/products/docker-desktop/).
-2. Download and extract the Crawlboard v0.6.1 source ZIP into a permanent local
+2. Download and extract the Crawlboard v0.7.1 source ZIP into a permanent local
    folder, for example `C:\Crawlboard`. Avoid extracting it inside OneDrive or
    another synced folder.
 3. In the Crawlboard folder, create your private environment file:
@@ -67,12 +67,16 @@ To start an already-built installation later, start Docker Desktop and run
    [Google AI Studio](https://aistudio.google.com/apikey). You can add optional
    OpenRouter or NVIDIA keys as fallbacks.
 2. Press **Save settings**, then use **Test AI fallback** or the relevant
-   provider test.
+   provider test. Automatic OpenRouter/NVIDIA fallback is off until you
+   explicitly enable it.
 3. Read the privacy notice shown for each provider. When AI handles a search
    or document request, relevant CV and job details are sent to that provider.
-   Crawlboard tries Gemini first, then configured OpenRouter, then NVIDIA. A
-   provider may receive a prompt before failing, so a fallback may receive the
-   same information.
+   If you opt into automatic fallback, a provider may receive a prompt before
+   failing, so the next provider may receive the same information. Settings
+   records which service was contacted and whether CV text was included, but
+   does not record prompt or CV content.
+4. Gemini usage is shown as an approximate local input-token estimate, not
+   Google's authoritative quota. You can set an optional local monthly cap.
 
 API keys are encrypted when stored, but they are still credentials: never share
 them. Free-tier access, model availability, and usage limits are controlled by
@@ -147,10 +151,18 @@ each provider.
 
 - On **Today**, enable **Daily automatic search** and choose a time if desired.
   It runs only while the computer and Docker are on.
+- In **Settings**, download a Crawlboard data backup or restore one. Backups
+  omit API keys and automatic-fallback consent. Restore merges missing records
+  and preserves records already on this computer.
 - To back up, stop Crawlboard with `docker compose down` (do **not** add `-v`),
   then make a private copy of `.env`, `data/`, and `secrets/`. The `secrets/`
   folder is needed to unlock saved API keys. Restart with
   `docker compose up -d`.
+- **Settings** also checks whether the data folder is writable and warns when
+  it detects a OneDrive path. Docker users should check the host's configured
+  mount path too. The confirmed **Wipe local data** action removes local
+  profile, jobs, documents, keys, settings, and activity history while leaving
+  the database and secret-key file in place.
 - To update an existing installation, keep its `.env`, `data/`, and `secrets/`
   unchanged, copy in the new application files, and run
   `docker compose up -d --build` from the same folder. Never use

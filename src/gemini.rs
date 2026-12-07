@@ -366,8 +366,49 @@ async fn call(app: &App, key: &str, model: &str, body: &Value) -> Result<String,
     Ok(text)
 }
 
+async fn audited_gemini_call(
+    app: &App,
+    key: &str,
+    model: &str,
+    body: &Value,
+    task: &str,
+    cv_included: bool,
+    estimated_tokens: usize,
+) -> Result<String, CallError> {
+    let audit_id = crate::gemini_outbound_start(app, task, cv_included, estimated_tokens).map_err(
+        |message| CallError {
+            kind: Kind::Other,
+            message,
+            wait: None,
+        },
+    )?;
+    let result = call(app, key, model, body).await;
+    crate::outbound_finish(
+        app,
+        audit_id,
+        if result.is_ok() { "success" } else { "failed" },
+    )
+    .map_err(|message| CallError {
+        kind: Kind::Other,
+        message,
+        wait: None,
+    })?;
+    result
+}
+
 /// Ask Google which models this key may use.
 pub async fn list_models(app: &App, key: &str) -> Result<Vec<String>, String> {
+    let audit_id = crate::outbound_start(app, "Gemini", "Model discovery", false, 0)?;
+    let result = list_models_inner(app, key).await;
+    crate::outbound_finish(
+        app,
+        audit_id,
+        if result.is_ok() { "success" } else { "failed" },
+    )?;
+    result
+}
+
+async fn list_models_inner(app: &App, key: &str) -> Result<Vec<String>, String> {
     let key_header = HeaderValue::from_str(key)
         .map_err(|_| "The key contains characters that are not allowed.".to_string())?;
     let url = format!("{}/v1beta/models?pageSize=200", base());
@@ -421,16 +462,30 @@ pub async fn list_models(app: &App, key: &str) -> Result<Vec<String>, String> {
 
 /// Answer a prompt. Tries the chosen model first; if it is busy, out of free quota,
 /// retired or too slow, moves on to the next model the key can use.
-pub async fn generate(app: &App, prompt: &str, json_mode: bool) -> Result<String, String> {
+pub async fn generate(
+    app: &App,
+    prompt: &str,
+    json_mode: bool,
+    task: &str,
+    cv_included: bool,
+) -> Result<String, String> {
     let gemini_result = match api_key(app) {
-        Ok(key) => generate_gemini(app, prompt, json_mode, &key).await,
+        Ok(key) => generate_gemini(app, prompt, json_mode, &key, task, cv_included).await,
         Err(problem) => Err(key_message(problem)),
     };
-    if gemini_result.is_ok() {
-        return gemini_result;
-    }
+    let fallback_setting = app
+        .db
+        .lock()
+        .ok()
+        .and_then(|conn| crate::setting(&conn, "ai_fallback_enabled").ok().flatten());
+    let fallback_enabled = crate::setting_enabled(fallback_setting);
+    let gemini_error = match gemini_result {
+        Ok(text) => return Ok(text),
+        Err(error) if !fallback_enabled => return Err(error),
+        Err(error) => error,
+    };
 
-    let mut failures = vec![format!("Gemini: {}", gemini_result.unwrap_err())];
+    let mut failures = vec![format!("Gemini: {gemini_error}")];
     for (provider, setting_name, env_name, model_setting, default_model, endpoint) in [
         (
             "OpenRouter",
@@ -453,8 +508,11 @@ pub async fn generate(app: &App, prompt: &str, json_mode: bool) -> Result<String
             continue;
         };
         let model = provider_model(app, model_setting, default_model);
-        match call_openai_compatible(
-            &app.http,
+        match call_openai_compatible_audited(
+            app,
+            provider,
+            task,
+            cv_included,
             provider_endpoint(endpoint),
             &key,
             &model,
@@ -486,6 +544,8 @@ async fn generate_gemini(
     prompt: &str,
     json_mode: bool,
     key: &str,
+    task: &str,
+    cv_included: bool,
 ) -> Result<String, String> {
     let mut body = json!({"contents":[{"role":"user","parts":[{"text":prompt}]}],"generationConfig":{"temperature":0.4}});
     if json_mode {
@@ -507,10 +567,13 @@ async fn generate_gemini(
             continue;
         }
         tried += 1;
-        let mut attempt = call(app, &key, &model, &body).await;
+        let tokens = crate::estimated_tokens(prompt);
+        let mut attempt =
+            audited_gemini_call(app, &key, &model, &body, task, cv_included, tokens).await;
         if matches!(&attempt, Err(e) if e.kind == Kind::Busy) {
             sleep(Duration::from_millis(2000)).await;
-            attempt = call(app, &key, &model, &body).await;
+            attempt =
+                audited_gemini_call(app, &key, &model, &body, task, cv_included, tokens).await;
         }
         match attempt {
             Ok(text) => {
@@ -633,8 +696,11 @@ pub async fn test_provider(app: &App, provider: &str) -> Result<String, String> 
     let key = provider_key(app, setting_name, env_name)
         .ok_or_else(|| format!("No {name} API key is configured."))?;
     let model = provider_model(app, model_setting, default_model);
-    call_openai_compatible(
-        &app.http,
+    call_openai_compatible_audited(
+        app,
+        name,
+        "Provider connectivity test",
+        false,
         provider_endpoint(endpoint),
         &key,
         &model,
@@ -643,6 +709,33 @@ pub async fn test_provider(app: &App, provider: &str) -> Result<String, String> 
     )
     .await
     .map(|_| format!("{name} works (model: {model})."))
+}
+
+async fn call_openai_compatible_audited(
+    app: &App,
+    service: &str,
+    task: &str,
+    cv_included: bool,
+    endpoint: String,
+    key: &str,
+    model: &str,
+    prompt: &str,
+    json_mode: bool,
+) -> Result<String, String> {
+    let audit_id = crate::outbound_start(
+        app,
+        service,
+        task,
+        cv_included,
+        crate::estimated_tokens(prompt),
+    )?;
+    let result = call_openai_compatible(&app.http, endpoint, key, model, prompt, json_mode).await;
+    crate::outbound_finish(
+        app,
+        audit_id,
+        if result.is_ok() { "success" } else { "failed" },
+    )?;
+    result
 }
 
 async fn call_openai_compatible(
@@ -729,10 +822,20 @@ pub async fn check_all(app: &App) -> Result<Vec<ModelCheck>, String> {
         models.insert(0, chosen);
     }
     models.truncate(6);
-    let body = json!({"contents":[{"role":"user","parts":[{"text":"Reply with the single word OK."}]}],"generationConfig":{"temperature":0,"maxOutputTokens":16}});
+    let prompt = "Reply with the single word OK.";
+    let body = json!({"contents":[{"role":"user","parts":[{"text":prompt}]}],"generationConfig":{"temperature":0,"maxOutputTokens":16}});
     let mut out = Vec::new();
     for model in models {
-        let r = call(app, &key, &model, &body).await;
+        let r = audited_gemini_call(
+            app,
+            &key,
+            &model,
+            &body,
+            "Gemini model check",
+            false,
+            crate::estimated_tokens(prompt),
+        )
+        .await;
         let item = match r {
             Ok(_) => {
                 if let Ok(mut m) = EXHAUSTED.lock() {

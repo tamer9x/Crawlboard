@@ -581,16 +581,25 @@ async function drawPlaces() {
 }
 
 async function renderSettings() {
-  const s = await api("/api/settings"), view = $("#view"); view.replaceChildren();
+  const [s, health, usage, outbound, sources] = await Promise.all([
+    api("/api/settings"),
+    api("/api/data/health").catch(() => null),
+    api("/api/usage").catch(() => null),
+    api("/api/privacy/outbound").catch(() => null),
+    api("/api/companies").catch(() => []),
+  ]);
+  const view = $("#view"); view.replaceChildren();
   const g = h("input", { type: "password", placeholder: s.geminiKeySet ? "A key is saved. Paste a new one to replace it." : "Paste your Gemini key here", autocomplete: "off" });
   const ork = h("input", { type: "password", placeholder: s.openrouterKeySet ? "A key is saved. Paste a new one to replace it." : "OpenRouter API key (optional)", autocomplete: "off" });
   const nvk = h("input", { type: "password", placeholder: s.nvidiaKeySet ? "A key is saved. Paste a new one to replace it." : "NVIDIA API key (optional)", autocomplete: "off" });
   const feeds = h("input", { type: "checkbox", style: "width:auto" }); feeds.checked = s.feedsEnabled !== false;
+  const aiFallback = h("input", { type: "checkbox", style: "width:auto" }); aiFallback.checked = s.aiFallbackEnabled === true;
+  const geminiCap = h("input", { type: "number", min: "0", max: "1000000000", step: "1000", value: String(s.geminiMonthlyCap || 0) });
   const mdl = h("input", { placeholder: "e.g. gemini-3.8-flash (optional)", value: s.savedModel || "" });
   const orModel = h("input", { value: s.openrouterModel || "openai/gpt-4o-mini" });
   const nvModel = h("input", { value: s.nvidiaModel || "meta/llama-3.1-70b-instruct" });
   const a1 = h("input", { placeholder: "Adzuna app id (optional)" }), a2 = h("input", { type: "password", placeholder: "Adzuna app key (optional)" });
-  const save = async (extra) => { await api("/api/settings", { method: "PUT", body: { geminiKey: g.value, openrouterKey: ork.value, nvidiaKey: nvk.value, openrouterModel: orModel.value, nvidiaModel: nvModel.value, feedsEnabled: feeds.checked, model: mdl.value, adzunaAppId: a1.value, adzunaAppKey: a2.value, ...extra } }); alert("Saved."); refresh(); };
+  const save = async (extra) => { await api("/api/settings", { method: "PUT", body: { geminiKey: g.value, openrouterKey: ork.value, nvidiaKey: nvk.value, openrouterModel: orModel.value, nvidiaModel: nvModel.value, feedsEnabled: feeds.checked, aiFallbackEnabled: aiFallback.checked, geminiMonthlyCap: Number(geminiCap.value || 0), model: mdl.value, adzunaAppId: a1.value, adzunaAppKey: a2.value, ...extra } }); alert("Saved."); refresh(); };
   // What Google says this key can use: filled in after the page appears
   const detected = h("div", { class: "detected" }, s.geminiKeySet ? h("span", { class: "pill live" }, h("i"), "Checking your key with Google…") : h("div", { class: "small mute" }, "Save your key and Crawlboard will check it and show the models it can use."));
   if (s.geminiKeySet) api("/api/gemini/models").then((r) => {
@@ -603,20 +612,23 @@ async function renderSettings() {
   view.append(h("div", { class: "head" }, h("div", { class: "grow" }, h("h1", {}, "Settings"), h("div", { class: "mute" }, `Crawlboard v${status.version || ""} · keys are stored only on this PC`)),
     h("button", { class: "btn", onclick: () => save() }, "Save settings")));
   const modelsOut = h("div", { class: "row", style: "gap:6px;margin-top:10px" });
-  const ai = h("div", { class: "card" }, h("h2", {}, "AI providers"), h("div", { class: "small mute" }, "Crawlboard tries Gemini first, then OpenRouter, then NVIDIA. Add whichever providers you want as fallbacks."),
+  const ai = h("div", { class: "card" }, h("h2", {}, "AI providers"), h("div", { class: "small mute" }, "Crawlboard uses Gemini by default. OpenRouter and NVIDIA are never used automatically unless you explicitly enable fallback below."),
     field("Gemini API key", g), h("div", { style: "margin-top:12px" }, detected),
     h("div", { class: "notice", style: "margin:8px 0" }, "Gemini privacy: CV text and job details are sent to Google when Gemini handles an AI task. Review Google's privacy terms and your key's billing or free-tier conditions."),
     field("Gemini model (optional)", mdl),
+    field("Gemini local monthly safety cap (estimated input tokens; 0 = no cap)", geminiCap),
+    h("div", { class: "notice", style: "margin:8px 0" }, usage ? `Local estimate for ${usage.month}: ${Number(usage.usedEstimatedTokens).toLocaleString()} input tokens. This is not Google's authoritative quota. ${usage.monthlyCap ? `${Math.max(0, Number(usage.monthlyCap) - Number(usage.usedEstimatedTokens)).toLocaleString()} estimated input tokens remain before the local cap of ${Number(usage.monthlyCap).toLocaleString()}.` : "No local cap is set."}` : "Gemini usage estimate is unavailable."),
+    h("label", { style: "margin:12px 0;display:flex;gap:8px;align-items:flex-start;color:var(--text)" }, aiFallback, h("span", {}, h("b", {}, "Allow automatic fallback to OpenRouter and NVIDIA"), h("div", { class: "small mute" }, "Off by default. If Gemini fails, the same prompt may include your CV text and job details and will be sent to configured fallback providers. Save to apply this choice."))),
     field("OpenRouter API key (optional)", ork),
-    h("div", { class: "notice", style: "margin:8px 0" }, "OpenRouter privacy: if Gemini cannot answer, configured prompts may be sent to OpenRouter and its selected model provider. Review OpenRouter's and the model provider's data terms and charges."),
+    h("div", { class: "notice", style: "margin:8px 0" }, "OpenRouter is contacted automatically only when the fallback option above is enabled. Review OpenRouter's and the selected model provider's data terms and charges."),
     field("OpenRouter model", orModel),
     h("div", { class: "row" }, h("button", { class: "btn ghost sm", onclick: (e) => testProvider("openrouter", e.target) }, "Test OpenRouter"), s.openrouterKeyStored ? h("button", { class: "btn ghost sm", onclick: async () => { await save({ clearOpenrouterKey: true }); } }, "Clear saved key") : null),
     field("NVIDIA API key (optional)", nvk),
-    h("div", { class: "notice", style: "margin:8px 0" }, "NVIDIA privacy: if earlier providers cannot answer, configured prompts may be sent to NVIDIA. Review NVIDIA's data terms and charges."),
+    h("div", { class: "notice", style: "margin:8px 0" }, "NVIDIA is contacted automatically only when the fallback option above is enabled. Review NVIDIA's data terms and charges."),
     field("NVIDIA model", nvModel),
     h("div", { class: "row" }, h("button", { class: "btn ghost sm", onclick: (e) => testProvider("nvidia", e.target) }, "Test NVIDIA"), s.nvidiaKeyStored ? h("button", { class: "btn ghost sm", onclick: async () => { await save({ clearNvidiaKey: true }); } }, "Clear saved key") : null),
-    h("div", { class: "small mute", style: "margin-top:8px" }, "A provider failure can occur after it received the prompt, so the same CV/job data may also reach the next enabled provider."),
-    h("div", { class: "row", style: "margin-top:12px" }, h("button", { class: "btn", onclick: (e) => testGemini(e.target, "/api/ai/test") }, "Test AI fallback"), h("button", { class: "btn ghost", onclick: (e) => checkAllModels(e.target, modelsOut) }, "Check Gemini models"), h("span", { class: "small mute" }, `Gemini: ${s.model}. Save first if you changed anything.`)), modelsOut);
+    h("div", { class: "small mute", style: "margin-top:8px" }, "A provider may receive the prompt before an error occurs. When fallback is enabled, subsequent configured providers may also receive the same prompt."),
+    h("div", { class: "row", style: "margin-top:12px" }, h("button", { class: "btn", onclick: (e) => testGemini(e.target, "/api/ai/test") }, "Test configured AI"), h("button", { class: "btn ghost", onclick: (e) => checkAllModels(e.target, modelsOut) }, "Check Gemini models"), h("span", { class: "small mute" }, `Gemini: ${s.model}. Save first if you changed anything.`)), modelsOut);
   const src = h("div", { class: "card" }, h("h2", {}, "Job sources"),
     h("div", { class: "small mute" }, "Company career pages are always searched. These add more."),
     h("label", { style: "margin-top:12px;display:flex;gap:8px;align-items:center;color:var(--text)" }, feeds, "Remote job feeds (Remotive and We Work Remotely, at most every 3 hours)"),
@@ -626,10 +638,75 @@ async function renderSettings() {
     h("ul", { class: "small", style: "margin:6px 0 0;padding-left:18px;line-height:1.8" },
       h("li", {}, "API keys are encrypted in the local database; the master key is stored separately."),
       h("li", {}, `Only the best ${s.aiTopN} jobs per search are sent to the configured AI provider(s), with the CV details needed to score them.`),
-      h("li", {}, "Gemini, OpenRouter, or NVIDIA may process prompts under their own privacy and retention terms. If a provider fails, the same prompt may be sent to the next configured provider."),
+      h("li", {}, "Gemini processes AI prompts. OpenRouter or NVIDIA receives prompts only when you enable automatic fallback; providers may process them under their own privacy and retention terms."),
       h("li", {}, `Expired jobs and jobs found more than 14 days ago move to History; nothing is automatically deleted.`),
       h("li", {}, "Crawlboard never applies for you and never sends email. You press Send and Submit.")));
+  const backupInput = h("input", { type: "file", accept: "application/json,.json", style: "display:none" });
+  const backupCard = h("div", { class: "card" }, h("h2", {}, "Backup and restore"),
+    h("div", { class: "small mute" }, "Backups include local jobs, profile, documents, settings, and history. API keys and automatic AI-fallback consent are never included. Restore merges missing records and keeps existing conflicts."),
+    h("div", { class: "row", style: "margin-top:10px" },
+      h("button", { class: "btn", onclick: async () => {
+        try {
+          const response = await fetch("/api/backup");
+          const data = await response.json().catch(() => ({}));
+          if (!response.ok) throw new Error(data.error || "Could not create backup.");
+          const blob = new Blob([JSON.stringify(data, null, 2)], { type: "application/json" });
+          const link = document.createElement("a");
+          link.href = URL.createObjectURL(blob);
+          link.download = `crawlboard-backup-${new Date().toISOString().slice(0, 10)}.json`;
+          link.click();
+          URL.revokeObjectURL(link.href);
+        } catch (error) { alert(error.message); }
+      } }, "Download backup"),
+      h("button", { class: "btn ghost", onclick: () => backupInput.click() }, "Restore backup"),
+      backupInput),
+    h("div", { class: health && !health.saveable ? "notice bad" : "notice", style: "margin-top:10px" },
+      health ? `Data folder: ${health.dataDirectory} · ${health.saveable ? "can save data" : "cannot write data"}` : "Storage health could not be checked."),
+    health && health.oneDrive ? h("div", { class: "notice bad", style: "margin-top:8px" }, "The detected data folder is under OneDrive. Concurrent syncing can damage or conflict with SQLite data; move it to a local folder.") : null,
+    h("div", { class: "small mute", style: "margin-top:6px" }, "Docker may show the container path rather than the host mount path, so check the host's CRAWLBOARD_DATA_DIR too."));
+  backupInput.addEventListener("change", async () => {
+    const file = backupInput.files && backupInput.files[0];
+    backupInput.value = "";
+    if (!file) return;
+    if (file.size > 20 * 1024 * 1024) { alert("Backup file is larger than 20 MB."); return; }
+    if (!confirm("Merge this backup into Crawlboard? Existing conflicting records will be kept.")) return;
+    try {
+      const backup = JSON.parse(await file.text());
+      const result = await api("/api/backup", { method: "PUT", body: backup });
+      alert(`Restore complete. Added records: ${Object.entries(result.added || {}).map(([name, count]) => `${name}: ${count}`).join(", ")}`);
+      refresh();
+    } catch (error) { alert(error.message); }
+  });
+
+  const failedSources = Array.isArray(sources) ? sources.filter((source) => Number(source.failure_count) >= 3) : [];
+  const sourceCard = h("div", { class: "card" }, h("h2", {}, "Source health"),
+    failedSources.length
+      ? h("div", { class: "notice bad" }, "These job boards have failed repeatedly. Check the board address or pause/remove it: ", failedSources.map((source) => `${source.name} (${source.failure_count} consecutive failures)`).join(", "))
+      : h("div", { class: "small mute" }, "No company board has reached three consecutive failures. Run Test all boards on the Companies page to refresh health."));
+
+  const outboundCalls = outbound && Array.isArray(outbound.calls) ? outbound.calls : [];
+  const outboundCard = h("div", { class: "card" }, h("h2", {}, "What leaves this PC"),
+    h("div", { class: "small mute" }, "Crawlboard records service, task, time, outcome, and whether CV text was sent. It never stores the prompt or CV content here."),
+    outboundCalls.length ? h("div", { style: "margin-top:8px;max-height:320px;overflow:auto" }, outboundCalls.slice(0, 50).map((call) =>
+      h("div", { class: "small", style: "padding:6px 0;border-bottom:1px solid var(--line)" },
+        `${new Date(call.time).toLocaleString()} · ${call.service} · ${call.task} · CV text ${call.cvIncluded ? "included" : "not included"} · ${call.result}${call.estimatedTokens ? ` · ~${Number(call.estimatedTokens).toLocaleString()} input tokens` : ""}`)
+    )) : h("div", { class: "small mute" }, "No outbound activity recorded yet."));
+
+  const wipe = h("button", { class: "btn danger", onclick: async () => {
+    if (!confirm("Permanently erase the local profile, CV, saved jobs, documents, company sources, contacts, settings (including API keys), logs, and usage history? This cannot be undone.")) return;
+    try {
+      await api("/api/data", { method: "DELETE" });
+      alert("Local Crawlboard data was erased. Add your profile and provider keys again to resume.");
+      refresh();
+    } catch (error) { alert(error.message); }
+  } }, "Erase all local data");
+  const wipeCard = h("div", { class: "card" }, h("h2", {}, "Erase local data"),
+    h("div", { class: "small mute" }, "Removes the profile/CV, jobs, generated documents, contacts, company sources, saved settings and API keys, events, and usage history. The database and secret-key file remain in place; Docker configuration is not changed."),
+    h("div", { style: "margin-top:10px" }, wipe));
+
   view.append(h("div", { class: "settings-grid" }, ai, h("div", {}, src, rules)));
+  view.append(h("div", { class: "settings-grid", style: "margin-top:14px" }, backupCard, sourceCard));
+  view.append(h("div", { class: "settings-grid", style: "margin-top:14px" }, outboundCard, wipeCard));
 }
 
 async function renderCompanies() {
@@ -644,7 +721,7 @@ async function renderCompanies() {
       h("button", { class: "btn", onclick: async () => { const r = await api("/api/companies", { method: "POST", body: { links: links.value } }); lastAddMsg = r.results; renderCompanies(); } }, "Add companies"),
       h("button", { class: "btn ghost", onclick: async () => { if (!confirm("Refresh the built-in company sources? Previous starter boards outside the focused list will be paused, not deleted. Saved jobs are not changed.")) return; const r = await api("/api/companies/seed", { method: "POST", body: {} }); lastAddMsg = [{ ok: true, message: `Starter sources refreshed: ${r.added} added, ${r.retired} previous starter boards paused. No saved jobs were changed.` }]; renderCompanies(); } }, "Refresh starter sources"),
       h("button", { class: "btn ghost", onclick: async (e) => { e.target.disabled = true; e.target.textContent = "Testing…"; const r = await api("/api/companies/test", { method: "POST", body: {} }); alert(`${r.ok} of ${r.tested} boards work.\n` + Object.entries(r.by || {}).filter(([k]) => k !== "ok").map(([k, n]) => `${n} ${({ not_found: "do not exist (safe to remove)", busy: "were busy: press Test again later", too_large: "are too large", error: "gave an error" })[k] || k}`).join("\n")); renderCompanies(); } }, "Test all boards")), out));
-  const t = h("table", {}, h("thead", {}, h("tr", {}, ["Company", "System", "Board name", "Status", ""].map((x) => h("th", {}, x)))), h("tbody", {}, list.map((c) => h("tr", {}, h("td", {}, c.name), h("td", {}, c.ats), h("td", {}, c.token), h("td", {}, badge(({ ok: "ok", not_found: "board not found", busy: "busy, retry later", too_large: "too large", error: "error", untested: "untested", retired: "outside starter list" })[c.last_status] || c.last_status, c.last_status === "ok" ? "b-ok" : c.last_status === "not_found" ? "b-bad" : "b-warn")),
+  const t = h("table", {}, h("thead", {}, h("tr", {}, ["Company", "System", "Board name", "Status", ""].map((x) => h("th", {}, x)))), h("tbody", {}, list.map((c) => h("tr", {}, h("td", {}, c.name), h("td", {}, c.ats), h("td", {}, c.token), h("td", {}, badge(({ ok: "ok", not_found: "board not found", busy: "busy, retry later", too_large: "too large", error: "error", untested: "untested", retired: "outside starter list" })[c.last_status] || c.last_status, c.last_status === "ok" ? "b-ok" : c.last_status === "not_found" ? "b-bad" : "b-warn"), Number(c.failure_count) >= 3 ? h("div", { class: "badge b-bad", style: "margin-top:5px" }, `${c.failure_count} consecutive failures`) : null),
     h("td", {}, h("button", { class: "btn ghost sm", onclick: async () => { await api(`/api/companies/${c.id}/toggle`, { method: "POST", body: {} }); renderCompanies(); } }, c.active ? "Pause" : "Resume"), " ", h("button", { class: "btn ghost sm", onclick: async () => { await api(`/api/companies/${c.id}`, { method: "DELETE" }); renderCompanies(); } }, "Remove"))))));
   view.append(h("div", { class: "card" }, h("h2", {}, `${list.length} companies`), t));
 }
@@ -658,10 +735,10 @@ async function renderAdd() {
   const tx = h("textarea", { rows: 5, placeholder: "If the link needs a login (LinkedIn, Indeed, SEEK), paste the job text here instead" });
   view.append(h("div", { class: "card" }, h("h2", {}, "Paste a job link"), h("div", { class: "small mute" }, "Crawlboard reads the page, pulls out the job, and gives it the full check, including Can I apply?. Uses your configured AI provider(s)."),
     field("Link", lk), field("Or paste the job text", tx), field("Shared by a friend? Their name (optional)", sb), field("Their note (optional)", sn),
-    h("div", { class: "row", style: "margin-top:10px" }, h("button", { class: "btn", onclick: async (e) => { e.target.disabled = true; e.target.textContent = "Reading…"; try { const r = await api("/api/jobs/from-link", { method: "POST", body: { url: lk.value, text: tx.value, sharedBy: sb.value, sharedNote: sn.value } }); tab = "jobs"; await refresh(); openJob(r.id); } catch (er) { alert(er.message); e.target.disabled = false; e.target.textContent = "Read this job"; } } }, "Read this job"))));
+    h("div", { class: "row", style: "margin-top:10px" }, h("button", { class: "btn", onclick: async (e) => { e.target.disabled = true; e.target.textContent = "Reading and scoring…"; try { const r = await api("/api/jobs/from-link", { method: "POST", body: { url: lk.value, text: tx.value, sharedBy: sb.value, sharedNote: sn.value } }); if (r.message) alert(r.message); tab = "jobs"; await refresh(); openJob(r.id); } catch (er) { alert(er.message); e.target.disabled = false; e.target.textContent = "Read this job"; } } }, "Read this job"))));
   view.append(h("div", { class: "card" }, h("h2", {}, "Or fill in the details yourself"), h("div", { class: "grid2" }, field("Job title", i("title")), field("Company", i("employer")), field("Location", i("location")), field("Country", i("country", "Canada / Australia / UAE")), field("Link to the job", i("url")), field("Date posted (optional)", Object.assign(i("postedAt"), { type: "date" }))), field("Description", f.description),
     h("div", { class: "grid2" }, field("Shared by a friend (optional)", i("sharedBy", "Friend's name")), field("Their note (optional)", i("sharedNote", "What they said about it"))),
-    h("div", { class: "row", style: "margin-top:10px" }, h("button", { class: "btn", onclick: async () => { try { const body = {}; for (const [k, el] of Object.entries(f)) body[k] = el.value; const r = await api("/api/jobs/manual", { method: "POST", body }); tab = "jobs"; await refresh(); openJob(r.id); } catch (e) { alert(e.message); } } }, "Add to my shortlist"))));
+    h("div", { class: "row", style: "margin-top:10px" }, h("button", { class: "btn", onclick: async () => { try { const body = {}; for (const [k, el] of Object.entries(f)) body[k] = el.value; const r = await api("/api/jobs/manual", { method: "POST", body }); if (r.message) alert(r.message); tab = "jobs"; await refresh(); openJob(r.id); } catch (e) { alert(e.message); } } }, "Add to my shortlist"))));
 }
 
 async function renderLog() {

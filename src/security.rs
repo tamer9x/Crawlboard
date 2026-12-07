@@ -182,12 +182,19 @@ pub async fn route_limits(State(app): State<App>, req: Request, next: Next) -> R
         Some(("gemini", 12))
     } else if path == "/api/jobs/from-link" {
         Some(("from-link", 20))
+    } else if path == "/api/jobs/manual" {
+        Some(("manual-job", 10))
     } else if path == "/api/run" {
         Some(("run", 6))
     } else if path.contains("/kit/") || path.contains("/followup/") {
         Some(("kit", 30))
     } else if path == "/api/companies/test" {
         Some(("company-test", 6))
+    } else if path.starts_with("/api/ai/test")
+        || path.ends_with("/check-source")
+        || path.ends_with("/check-application")
+    {
+        Some(("manual-check", 6))
     } else {
         None
     };
